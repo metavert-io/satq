@@ -1,0 +1,11 @@
+satq
+https://github.com/metavert-io/satq
+
+Copyright (c) 2026 Metavert LLC.
+
+Everything in this repository (the commands satq and lanereg, proctree.py, solve_until.py, the tests, the examples,
+the scripts, the CI configuration and the documentation) is licensed under the MIT License: see LICENSE.
+
+No third-party code or text is included. solve_until.py works with PySAT (https://github.com/pysathq/pysat) and the
+SAT solvers it wraps, and the examples call solvers such as CaDiCaL; these are installed separately, each under its
+own licence, and are not redistributed here.

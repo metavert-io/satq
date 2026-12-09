@@ -1,0 +1,61 @@
+name: test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['system', '3.12', '3.x']
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        if: matrix.python != 'system'
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Choose the Python
+        run: |
+          if [ "${{ matrix.python }}" = system ]; then
+            echo "PY=/usr/bin/python3" >> "$GITHUB_ENV"
+          else
+            echo "PY=$(command -v python3)" >> "$GITHUB_ENV"
+          fi
+
+      - name: satq and lanereg (toy jobs only, no solver)
+        run: |
+          "$PY" --version
+          "$PY" -I tests/test_satq_lanereg.py -v
+
+      - name: solve_until with a stand-in solver
+        run: |
+          "$PY" -I tests/test_solve_until.py -v
+
+      - name: Examples (sleep jobs in throwaway state folders)
+        env:
+          SATQ_RESERVE_GB: '0'      # hosted runners have 7 GB; the examples are not about memory, as in the tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -sf "$PY" "$RUNNER_TEMP/bin/python3"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          sh examples/quickstart.sh
+          sh examples/stale_jobs.sh
+          "$PY" examples/php_cnf.py 6 > "$RUNNER_TEMP/php6.cnf"
+          head -2 "$RUNNER_TEMP/php6.cnf"
+
+      - name: solve_until with PySAT's solvers
+        if: matrix.python == '3.12'
+        run: |
+          "$PY" -m pip install python-sat
+          "$PY" -I tests/test_solve_until.py -v
+          "$PY" examples/php_until.py 11 3

@@ -1,0 +1,767 @@
+#!/usr/bin/env python3
+"""satq: run a solver job under a machine-wide slot limit, a memory gate and a hard time cap (macOS).
+
+  satq run --lane NAME --mem-gb X --cap SECONDS [options] -- CMD [ARGS...]
+  satq status [--slots N] [--json]     slots, memory, running and waiting jobs
+  satq log [-n 20] [--lane NAME] [--json]
+
+run:
+  1. takes one of N slots (--slots; default: env SATQ_SLOTS, else the number of performance cores, else half the
+     logical CPUs): an flock on $SATQ_LOCKS/satq-slot<k>. The job inherits the lock, so the slot stays taken while
+     the job's main process lives, even if satq is killed (children the job starts keep it only if they inherit the
+     descriptor: Python's subprocess closes it by default);
+  2. waits until free+inactive+speculative memory (vm_stat), minus what running satq jobs may still grow into
+     (their --mem-gb minus their current RSS), is at least --mem-gb plus a reserve (--reserve-gb; default: env
+     SATQ_RESERVE_GB, else 4 GB); checked every 15 s;
+  3. runs CMD at nice --nice (default 15) in its own session and process group, registered in lanes.tsv (see lanereg);
+  4. at --cap seconds sends SIGTERM (and SIGCONT) to the job's process group and to all its descendants, waits
+     --grace (30 s), then SIGKILLs what is left; processes left behind by a job that exits on its own are stopped
+     the same way. Descendants that left the job's group are found from samples of the job's tree (every second for
+     the first 10 s, then every 5 s): one that both leaves the group and loses its parent between two samples can
+     escape;
+  5. appends one row to satq.tsv: start/end UTC, lane, status, rc, wall, wait, maxrss (largest single process of the
+     job, from wait4), peak tree RSS (sum over the job's processes, sampled), CPU seconds, slot, cmd.
+  If satq gets SIGTERM/SIGINT/SIGHUP before the job has ended, it stops the job the same way (at most 10 s of grace
+  from then on), records status aborted and exits 128+signal.
+  If satq is SIGKILLed, the job runs on without a cap, keeps its slot, and shows up in `lanereg reap --stale`.
+  Programs satq would not be allowed to stop (agents, system and desktop programs, anything SATQ_PROTECT matches:
+  see proctree.py) are refused.
+
+Exit codes: the job's own code; 124 = stopped at the cap; 75 = not admitted within --admit-timeout; 127 = could not
+start; 128+N = satq got signal N; 70 = internal error (if the job had started, it was stopped); 2 = usage or setup.
+satq.tsv's status column (ok, fail, capped, admit-timeout, aborted, spawn-error, error; for SAT solvers sat, unsat,
+unknown for exit codes 10, 20, 0; --ok-rc sets which codes count as ok) tells these apart from a job that exits
+with 124 itself.
+The job's environment gets SATQ_LANE, SATQ_SLOT, SATQ_CAP, and LANE_HEARTBEAT if --heartbeat is given
+(solve_until touches it at every heartbeat).
+Files: $SATQ_HOME (default $XDG_STATE_HOME/satq, else ~/.local/state/satq) holds satq.tsv, lanes.tsv, lanes-seen/ and
+run/; the slot locks are in $SATQ_LOCKS (default $SATQ_HOME/locks).
+"""
+import argparse
+import errno
+import fcntl
+import glob
+import json
+import math
+import os
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import proctree as pt  # noqa: E402
+
+TSV = os.path.join(pt.HOME, 'satq.tsv')
+RUN = os.path.join(pt.HOME, 'run')
+COLS = ['start_utc', 'end_utc', 'lane', 'status', 'rc', 'wall_s', 'wait_s', 'cap_s', 'mem_gb', 'maxrss_mb',
+        'peak_tree_rss_mb', 'cpu_s', 'slot', 'pid', 'cwd', 'cmd']
+
+# SAT solvers exit 10 (SAT), 20 (UNSAT) and 0 (UNKNOWN: a limit was hit) by the SAT-competition convention, so for
+# them those codes are outcomes, not failures. satq's own exit code stays the job's.
+SAT_SOLVERS = {'cadical', 'kissat', 'lingeling', 'plingeling', 'treengeling', 'minisat', 'glucose', 'glucose-syrup',
+               'cryptominisat', 'cryptominisat5', 'cadiback', 'picosat', 'maplesat', 'kissat_mab'}
+WRAPPERS = {'nice', 'env', 'stdbuf', 'timeout', 'gtimeout', 'time', 'taskpolicy', 'caffeinate'}
+
+
+def job_program(cmd):
+    """The program a command line runs, past wrappers such as nice -n 5, env A=B, stdbuf -oL, timeout -k 9 60."""
+    k = 0
+    while k < len(cmd):
+        base = os.path.basename(cmd[k])
+        if base not in WRAPPERS:
+            return base
+        k += 1
+        while k < len(cmd) and (cmd[k].startswith('-') or '=' in cmd[k] or cmd[k].replace('.', '', 1).isdigit()
+                                or (base in ('timeout', 'gtimeout') and cmd[k][:-1].replace('.', '', 1).isdigit()
+                                    and cmd[k][-1:] in 'smhd')):
+            k += 1
+    return ''
+
+
+def job_status(cmd, rc, ok_rc=None):
+    """satq.tsv's status for a job that ran to its end with exit code rc: 'ok' or 'fail'; for a SAT solver 'sat' (10),
+    'unsat' (20), 'unknown' (0) or 'fail'. --ok-rc (a set of codes) overrides: listed codes are 'ok', others 'fail'."""
+    if ok_rc is not None:
+        return 'ok' if rc in ok_rc else 'fail'
+    if job_program(cmd) in SAT_SOLVERS:
+        return {10: 'sat', 20: 'unsat', 0: 'unknown'}.get(rc, 'fail')
+    return 'ok' if rc == 0 else 'fail'
+
+SAMPLE_FAST_S, FAST_FOR_S, SAMPLE_S = 1.0, 10.0, 5.0
+ABORT_GRACE_S = 10.0
+GB = 1024.0 ** 3
+
+
+def say(msg):
+    try:
+        sys.stderr.write('satq: %s\n' % msg)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
+class Abort(Exception):
+    def __init__(self, sig):
+        Exception.__init__(self, sig)
+        self.sig = sig
+
+
+_sig = {'raise': True, 'got': None}
+
+
+def _on_signal(signum, frame):
+    _sig['got'] = _sig['got'] or signum
+    if _sig['raise']:
+        _sig['raise'] = False
+        raise Abort(signum)
+
+
+def hold_signals():
+    """From here on a signal is only recorded (the job is being stopped, or is being started)."""
+    _sig['raise'] = False
+
+
+def remaining(deadline):
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+# ---- memory ------------------------------------------------------------------------------------------------------
+
+def vm_available_gb():
+    """free + inactive + speculative pages from vm_stat, in GB (None if vm_stat fails). vm_stat's "Pages free"
+    already has the speculative pages taken out (Mach's own free count includes them), so adding the two counts
+    nothing twice."""
+    try:
+        out = subprocess.run(['/usr/bin/vm_stat'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             universal_newlines=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    page, vals = 4096, {}
+    for line in out.splitlines():
+        if 'page size of' in line:
+            page = int(line.split('page size of')[1].split()[0])
+            continue
+        k, _, v = line.partition(':')
+        v = v.strip().rstrip('.')
+        if v.isdigit():
+            vals[k.strip()] = int(v)
+    if 'Pages free' not in vals or 'Pages inactive' not in vals:
+        return None
+    return (vals['Pages free'] + vals['Pages inactive'] + vals.get('Pages speculative', 0)) * page / GB
+
+
+# ---- slots -------------------------------------------------------------------------------------------------------
+
+def slot_path(k):
+    return os.path.join(pt.LOCKS, 'satq-slot%d' % k)
+
+
+def slot_numbers():
+    ks = []
+    for p in glob.glob(os.path.join(pt.LOCKS, 'satq-slot*')):
+        tail = os.path.basename(p)[len('satq-slot'):]
+        if tail.isdigit():
+            ks.append(int(tail))
+    return sorted(ks)
+
+
+def read_slot(f):
+    for attempt in (0, 1):
+        f.seek(0)
+        try:
+            return json.loads(f.read() or '{}')
+        except ValueError:
+            time.sleep(0.05)                    # caught a rewrite half-way (only `status` can: see admit_lock)
+    return {}
+
+
+def write_slot(f, info):
+    f.seek(0)
+    f.truncate()
+    f.write(json.dumps(info))
+    f.flush()
+
+
+def admit_lock(timeout):
+    """The admission lock, held while memory is checked and while an admitted job's slot file is rewritten, so an
+    admission never reads a half-written slot file. Returns the open file, or None after `timeout` seconds."""
+    lk = open(os.path.join(pt.LOCKS, 'satq-admit.lock'), 'a+')
+    if pt.flock_wait(lk, fcntl.LOCK_EX, timeout):
+        return lk
+    lk.close()
+    return None
+
+
+def slot_state(k):
+    """None if slot k is free, else the holder's info dict (from the lock file)."""
+    if not os.path.exists(slot_path(k)):
+        return None
+    try:
+        f = open(slot_path(k), 'a+')
+    except OSError:
+        return None
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            return read_slot(f)
+        fcntl.flock(f, fcntl.LOCK_UN)
+        return None
+
+
+def take_slot(n, deadline):
+    """Wait for one of slots 0..n-1; returns (k, file), or None once the deadline (monotonic) has passed. The first
+    try is always made; no try is made after the deadline."""
+    os.makedirs(pt.LOCKS, exist_ok=True)
+    said = False
+    while True:
+        for k in range(n):
+            f = open(slot_path(k), 'a+')
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return k, f
+            except OSError as e:
+                f.close()
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+        if not said:
+            say('all %d slots busy, waiting' % n)
+            said = True
+        left = remaining(deadline)
+        if left is not None and left <= 0:
+            return None
+        time.sleep(2.0 if left is None else min(2.0, left))
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+
+
+def growth_gb(procs, skip_slot):
+    """Memory running satq jobs may still take: sum over admitted jobs of max(0, mem_gb - RSS of the job's group).
+    procs None (ps failed): every admitted job counts in full."""
+    total = 0.0
+    for k in slot_numbers():
+        if k == skip_slot:
+            continue
+        info = slot_state(k)
+        if not info or not info.get('admitted_utc'):     # jobs still waiting reserve nothing
+            continue
+        mem = float(info.get('mem_gb') or 0)
+        job = info.get('job_pid')
+        if not job or procs is None:
+            total += mem
+            continue
+        rss = sum(p.rss_kb for p in procs.values() if p.pgid == job and not p.zombie) / 1024.0 ** 2
+        total += max(0.0, mem - rss)
+    return total
+
+
+def admit(k, f, info, mem_gb, reserve_gb, deadline, recheck):
+    """Wait until memory allows the job, and record the admission in the slot file (under the admission lock).
+    Returns (available, promised) GB, or None once the deadline has passed (the first check is always made)."""
+    said, first = False, True
+    while True:
+        left = remaining(deadline)
+        if not first and left is not None and left <= 0:
+            return None
+        lk = admit_lock(30.0 if left is None else max(left, 2.0 if first else 0.0))
+        first_try, first = first, False
+        if lk is None:
+            continue
+        avail = grow = None
+        try:
+            avail = vm_available_gb()
+            try:
+                procs = pt.snapshot(timeout=10.0 if left is None else min(10.0, max(1.0, left)))
+            except pt.SnapshotError as e:
+                procs = None
+                say('cannot list processes (%s): counting running jobs at their full --mem-gb' % e)
+            grow = growth_gb(procs, k)
+            if avail is not None and avail - grow >= mem_gb + reserve_gb:
+                if not first_try and deadline is not None and time.monotonic() >= deadline:
+                    return None             # the checks ran past the deadline: do not admit late
+                info.update({'admitted_utc': pt.utc(), 'avail_gb': round(avail, 1), 'promised_gb': round(grow, 1)})
+                write_slot(f, info)
+                return avail, grow
+        finally:
+            lk.close()
+        left = remaining(deadline)
+        if left is not None and left <= 0:
+            return None
+        if not said:
+            say('waiting for memory: need %.1f GB + %.1f GB reserve; available %s GB, of which %s GB is promised '
+                'to running jobs (rechecked every %gs)' % (mem_gb, reserve_gb, '?' if avail is None else '%.1f' % avail,
+                                                          '?' if grow is None else '%.1f' % grow, recheck))
+            said = True
+        time.sleep(recheck if left is None else min(recheck, left))
+
+
+# ---- run state (for satq status) ---------------------------------------------------------------------------------
+
+def run_file():
+    return os.path.join(RUN, 'satq-%d.json' % os.getpid())
+
+
+def set_phase(info, phase):
+    info['phase'] = phase
+    try:
+        os.makedirs(RUN, exist_ok=True)
+        pt.write_json_atomic(run_file(), info)
+    except OSError:
+        pass
+
+
+def tidy_run_dir():
+    for p in glob.glob(os.path.join(RUN, 'satq-*.json')):
+        try:
+            pid = int(os.path.basename(p)[5:-5])
+            os.kill(pid, 0)
+        except (ValueError, ProcessLookupError):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        except PermissionError:
+            pass
+
+
+# ---- run ---------------------------------------------------------------------------------------------------------
+
+def protected_command(cmd):
+    exe = cmd[0] if os.sep in cmd[0] else (shutil.which(cmd[0]) or cmd[0])
+    return pt.is_protected_proc(pt.Proc(0, 0, 0, os.getuid(), 0, 'R', '', ' '.join([exe] + cmd[1:])))
+
+
+def cmd_run(a):
+    cmd = a.cmd[1:] if a.cmd and a.cmd[0] == '--' else a.cmd
+    if not cmd:
+        return usage('satq run: no command given (put it after --)')
+    if not pt.LANE_RE.match(a.lane):
+        return usage('satq run: --lane must be 1-80 characters from A-Z a-z 0-9 . _ : @ / + - (got %r)' % a.lane)
+    nums = [a.mem_gb, a.cap, a.grace, a.mem_recheck, a.reserve_gb] + ([a.admit_timeout] if a.admit_timeout is not None
+                                                                      else [])
+    if not all(math.isfinite(x) for x in nums) or a.mem_gb < 0 or a.cap <= 0 or a.slots < 1 or a.grace < 0 \
+            or a.mem_recheck <= 0 or a.reserve_gb < 0 or not 0 <= a.nice <= 20 \
+            or (a.admit_timeout is not None and a.admit_timeout < 0):
+        return usage('satq run: need finite numbers with --mem-gb >= 0, --cap > 0, --slots >= 1, --grace >= 0, '
+                     '--mem-recheck > 0, --reserve-gb >= 0, --admit-timeout >= 0 and 0 <= --nice <= 20')
+    if protected_command(cmd):
+        return usage('satq run: refusing to run %s: it is an agent, system or service program (or matches '
+                     'SATQ_PROTECT), which satq would not be allowed to stop at the cap' % cmd[0])
+    try:
+        pt.ensure_home()
+    except OSError as e:
+        say('cannot create the state folder %s or the lock folder %s: %s' % (pt.HOME, pt.LOCKS, e))
+        return 70
+    heartbeat = os.path.abspath(a.heartbeat) if a.heartbeat else ''
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, _on_signal)
+    tidy_run_dir()
+    t_sub, m_sub = time.time(), time.monotonic()
+    deadline = None if a.admit_timeout is None else m_sub + a.admit_timeout
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = ''
+    row = {'lane': a.lane, 'cap_s': a.cap, 'mem_gb': a.mem_gb, 'cwd': cwd, 'cmd': shlex.join(cmd)
+           if hasattr(shlex, 'join') else ' '.join(shlex.quote(c) for c in cmd), 'pid': '', 'slot': ''}
+    state = {'satq_pid': os.getpid(), 'lane': a.lane, 'mem_gb': a.mem_gb, 'cap_s': a.cap, 'cmd': row['cmd'][:300],
+             'since': pt.utc(t_sub)}
+    started = {}
+
+    def finish(status, rc, extra=None):
+        t_end, m_end = time.time(), time.monotonic()
+        t0, m0 = started.get('t'), started.get('m')
+        row.update({'start_utc': pt.utc(t0 if t0 is not None else t_sub), 'end_utc': pt.utc(t_end), 'status': status,
+                    'rc': rc, 'wall_s': '%.2f' % (m_end - m0) if m0 is not None else '0',
+                    'wait_s': '%.2f' % ((m0 if m0 is not None else m_end) - m_sub)})
+        row.update(extra or {})
+        try:
+            pt.append_tsv(TSV, COLS, row)
+        except OSError as e:
+            say('could not write %s: %s' % (TSV, e))
+        try:
+            os.unlink(run_file())
+        except OSError:
+            pass
+        return rc
+
+    slot_f = None
+    try:
+        set_phase(state, 'waiting for a slot')
+        got = take_slot(a.slots, deadline)
+        if got is None:
+            say('no slot free within --admit-timeout %gs' % a.admit_timeout)
+            return finish('admit-timeout', 75)
+        k, slot_f = got
+        row['slot'] = k
+        info = {'satq_pid': os.getpid(), 'lane': a.lane, 'mem_gb': a.mem_gb, 'cap_s': a.cap, 'since': pt.utc(),
+                'cmd': row['cmd'][:300]}
+        write_slot(slot_f, info)
+        state['slot'] = k
+        set_phase(state, 'waiting for memory')
+        if admit(k, slot_f, info, a.mem_gb, a.reserve_gb, deadline, a.mem_recheck) is None:
+            say('memory did not allow %.1f GB (+ %.1f GB reserve) within --admit-timeout %gs'
+                % (a.mem_gb, a.reserve_gb, a.admit_timeout))
+            slot_f.close()
+            return finish('admit-timeout', 75)
+        env = dict(os.environ, SATQ_LANE=a.lane, SATQ_SLOT=str(k), SATQ_CAP='%g' % a.cap)
+        if heartbeat:
+            env['LANE_HEARTBEAT'] = heartbeat
+        delta = max(0, a.nice - os.getpriority(os.PRIO_PROCESS, 0))
+        argv = (['/usr/bin/nice', '-n', str(delta), '--'] if delta else []) + cmd
+        hold_signals()      # a signal during the spawn is only recorded; it is acted on once the job is tracked
+        started.update(t=time.time(), m=time.monotonic())
+        try:
+            child = subprocess.Popen(argv, start_new_session=True, pass_fds=(slot_f.fileno(),), env=env)
+        except OSError as e:
+            say('could not start %s: %s' % (cmd[0], e))
+            return finish('spawn-error', 127)
+    except Abort as e:
+        say('got signal %d before the job started' % e.sig)
+        return finish('aborted', 128 + e.sig)
+
+    # ---- the job is running: from here every path stops the whole tree before satq exits ----
+    pid = child.pid
+    row['pid'] = pid
+    known = {}                  # pid -> lstart of every process seen in the job's tree
+    peak = [None]               # MB; None until the first sample
+    entry = {}
+
+    def collect(procs):
+        t = {}
+        for p in procs.values():
+            if p.pgid == pid and not p.zombie:
+                t[p.pid] = p.lstart
+        for q, l in list(known.items()):
+            if pt.same(procs, q, l):
+                t[q] = l
+            else:
+                del known[q]            # gone for good: a reused pid has another start time
+        for d in pt.descendants(procs, [pid] + list(t)):
+            if not procs[d].zombie:
+                t[d] = procs[d].lstart
+        known.update(t)
+        return t, {pid}
+
+    def to_cap(at_most):
+        """A time limit for a blocking step: never much past the cap."""
+        return min(at_most, max(1.0, started['m'] + a.cap - time.monotonic()))
+
+    def publish(lock_wait):
+        """Record the job's pid in the slot file, under the admission lock (admissions read it); False if the lock
+        is busy (the slot then still counts the job at its full --mem-gb, and the next sample tries again)."""
+        lk = admit_lock(lock_wait)
+        if lk is None:
+            return False
+        try:
+            write_slot(slot_f, info)
+        finally:
+            lk.close()
+        return True
+
+    def sample():
+        if pending['publish']:
+            pending['publish'] = not publish(0.5)
+        t_snap = time.time()
+        try:
+            procs = pt.snapshot(timeout=to_cap(10.0))
+        except pt.SnapshotError:
+            return                      # a missed sample only costs accuracy
+        before = dict(known)
+        t, _ = collect(procs)
+        peak[0] = max(peak[0] or 0.0, sum(procs[q].rss_kb for q in t) / 1024.0)
+        if entry and known != before:
+            pt.seen_update(entry['id'], known, procs, t_snap, timeout=0.5)   # lanereg follows them if satq dies
+
+    def hurry():
+        return _sig['got'] is not None
+
+    pending = {'publish': True}
+    info['job_pid'] = pid
+
+    status, stray, refused, verified = None, {}, {}, True
+    try:
+        try:
+            _sig['raise'] = True
+            if _sig['got']:
+                _sig['raise'] = False
+                raise Abort(_sig['got'])
+            try:
+                procs = pt.snapshot([pid], timeout=to_cap(10.0))
+            except pt.SnapshotError as e:
+                procs = {}
+                say('warning: cannot list processes (%s); the job is not registered in lanes.tsv' % e)
+            q = procs.get(pid)
+            if q is not None:
+                info['job_lstart'] = q.lstart
+                known[pid] = q.lstart
+            pending['publish'] = not publish(min(5.0, to_cap(5.0)))
+            if q is not None:
+                # registered even if it has already exited: it may have left processes behind
+                entry.update(pt.registry_add(a.lane, pid, a.cap, heartbeat=heartbeat, source='satq',
+                                             supervisor=os.getpid(), procs=procs, allow_exited=True,
+                                             timeout=min(5.0, to_cap(5.0))))
+        except (OSError, ValueError, KeyError) as e:
+            say('warning: could not register the job in lanes.tsv: %s' % e)
+        state.update({'job_pid': pid, 'started': pt.utc(started['t'])})
+        set_phase(state, 'running')
+        say('slot %d, lane %s, job pid %d, cap %gs: %s' % (k, a.lane, pid, a.cap, row['cmd'][:200]))
+        kq = select.kqueue()
+        exited = False
+        try:
+            kq.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                      select.KQ_NOTE_EXIT)], 0, 0)
+        except OSError as e:
+            if e.errno != errno.ESRCH:
+                raise
+            exited = True                       # already exited (a zombie until we reap it)
+        cap_end = started['m'] + a.cap
+        next_sample = time.monotonic() + SAMPLE_FAST_S
+        while not exited:
+            now = time.monotonic()
+            if now >= cap_end:
+                status = 'capped'
+                break
+            if now >= next_sample:
+                sample()
+                next_sample = time.monotonic() + (SAMPLE_FAST_S if now - started['m'] < FAST_FOR_S else SAMPLE_S)
+            if kq.control(None, 1, max(0.0, min(cap_end, next_sample) - time.monotonic())):
+                exited = True
+        kq.close()
+        hold_signals()
+        # the job's leader is not reaped until the end, so its pid, which is the group id, cannot be reused meanwhile
+        if status == 'capped':
+            say('cap of %gs reached: stopping the job (SIGTERM, SIGKILL after %gs)' % (a.cap, a.grace))
+            stray, refused, verified = pt.kill_tree(collect, a.grace, say, pinned={pid}, hurry=hurry,
+                                                    hurry_grace=ABORT_GRACE_S)
+        else:
+            try:
+                left, _ = collect(pt.snapshot(timeout=10.0))
+                if left:
+                    say('the job exited but left %d process(es) running; stopping them' % len(left))
+            except pt.SnapshotError as e:
+                left = None
+                say('cannot check for processes the job left behind (%s); stopping its group' % e)
+            if left or left is None:
+                stray, refused, verified = pt.kill_tree(collect, a.grace, say, pinned={pid}, hurry=hurry,
+                                                        hurry_grace=ABORT_GRACE_S)
+    except Abort as e:
+        hold_signals()
+        status = 'aborted'
+        say('got signal %d: stopping the job (SIGTERM, SIGKILL after %gs)' % (e.sig, min(a.grace, ABORT_GRACE_S)))
+        stray, refused, verified = pt.kill_tree(collect, min(a.grace, ABORT_GRACE_S), say, pinned={pid})
+    except Exception as e:      # never leave a job running without its cap
+        hold_signals()
+        status = 'error'
+        say('internal error (%s: %s): stopping the job' % (type(e).__name__, e))
+        stray, refused, verified = pt.kill_tree(collect, min(a.grace, ABORT_GRACE_S), say, pinned={pid})
+
+    # reap the job: exit status and rusage (ru_maxrss is in bytes on macOS)
+    wstatus, ru = None, None
+    end = time.monotonic() + 15
+    while True:
+        try:
+            r = os.wait4(pid, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if r[0] == pid:
+            wstatus, ru = r[1], r[2]
+            break
+        if time.monotonic() > end:
+            say('warning: the job (pid %d) did not exit after SIGKILL' % pid)
+            break
+        time.sleep(0.1)
+    if _sig['got'] and status != 'error':
+        status = 'aborted'          # a signal came before the job was reaped: while it ran or was being stopped
+    if wstatus is not None:
+        code = os.waitstatus_to_exitcode(wstatus) if hasattr(os, 'waitstatus_to_exitcode') else (
+            -os.WTERMSIG(wstatus) if os.WIFSIGNALED(wstatus) else os.WEXITSTATUS(wstatus))
+        child.returncode = code
+        job_rc = code if code >= 0 else 128 - code
+    else:
+        job_rc = -1
+    if status is None:
+        status = job_status(cmd, job_rc, a.ok_rc)
+    rc = {'capped': 124, 'aborted': 128 + (_sig['got'] or signal.SIGTERM), 'error': 70}.get(status, job_rc)
+    extra = {'maxrss_mb': '%.1f' % (ru.ru_maxrss / 1024.0 ** 2) if ru else '',
+             'cpu_s': '%.2f' % (ru.ru_utime + ru.ru_stime) if ru else '',
+             'peak_tree_rss_mb': '' if peak[0] is None else '%.1f' % peak[0]}
+    left_over = dict(stray)
+    left_over.update(refused)
+    if wstatus is None or left_over or not verified:
+        # leave the lanes.tsv entry open (with its seen file): once satq has exited, `lanereg reap --stale` finds it
+        say('warning: the job may not be fully stopped: %s' % (
+            'still alive: %s' % ' '.join(map(str, sorted(left_over))) if left_over else
+            'could not list processes to check' if not verified else 'the job could not be reaped'))
+        if entry:
+            pt.seen_update(entry['id'], dict(list(known.items()) + list(left_over.items())), None, time.time())
+    elif entry:
+        try:
+            pt.registry_end(entry['id'], 'satq %s rc=%s' % (status, job_rc))
+        except OSError as e:
+            say('warning: could not write the end of the job to lanes.tsv: %s' % e)
+    say('%s: rc %s, %.1fs' % (status, job_rc, time.monotonic() - started['m']))
+    finish(status, job_rc, extra)
+    slot_f.close()
+    return rc
+
+
+# ---- status / log ------------------------------------------------------------------------------------------------
+
+def cmd_status(a):
+    procs = pt.snapshot()
+    slots = []
+    for k in sorted(set(range(a.slots)) | set(slot_numbers())):
+        info = slot_state(k)
+        s = {'slot': k, 'busy': info is not None}
+        if info is not None:
+            job = info.get('job_pid')
+            s.update(info)
+            if job:
+                s['job_alive'] = pt.same(procs, job, info.get('job_lstart'))
+                s['rss_gb'] = round(sum(p.rss_kb for p in procs.values() if p.pgid == job and not p.zombie)
+                                    / 1024.0 ** 2, 2)
+            sp = info.get('satq_pid')
+            s['satq_alive'] = bool(sp) and sp in procs and not procs[sp].zombie
+        slots.append(s)
+    waiting = []
+    for p in sorted(glob.glob(os.path.join(RUN, 'satq-*.json'))):
+        try:
+            with open(p) as f:
+                w = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if w.get('phase', '').startswith('waiting') and w.get('satq_pid') in procs:
+            waiting.append(w)
+    avail = vm_available_gb()
+    grow = growth_gb(procs, None)
+    out = {'utc': pt.utc(), 'locks': pt.LOCKS, 'slots': slots, 'busy': sum(s['busy'] for s in slots),
+           'waiting': waiting, 'available_gb': None if avail is None else round(avail, 1),
+           'promised_gb': round(grow, 1)}
+    if a.json:
+        print(json.dumps(out, indent=1))
+        return 0
+    print('satq %s: %d of %d slots busy (%s/satq-slot*)' % (out['utc'], out['busy'], len(slots), pt.LOCKS))
+    print('memory: %s GB available (free+inactive+speculative), %.1f GB of it promised to running jobs'
+          % ('?' if avail is None else '%.1f' % avail, grow))
+    now = time.time()
+    for s in slots:
+        if not s['busy']:
+            print('  slot %d  free' % s['slot'])
+            continue
+        run = pt.dur(now - pt.utc_epoch(s['admitted_utc'])) if s.get('admitted_utc') else '-'
+        print('  slot %d  busy  lane %s  job %s%s  satq %s%s  mem %s GB  rss %s GB  running %s  %s' % (
+            s['slot'], s.get('lane'), s.get('job_pid', '-'), '' if s.get('job_alive', True) else ' (gone)',
+            s.get('satq_pid'), '' if s.get('satq_alive') else ' (dead: cap not enforced)', s.get('mem_gb'),
+            s.get('rss_gb', '-'), run, (s.get('cmd') or '')[:80]))
+    for w in waiting:
+        print('  waiting  satq %s  lane %s  %s  mem %s GB  since %s  %s' % (
+            w.get('satq_pid'), w.get('lane'), w.get('phase'), w.get('mem_gb'), w.get('since'),
+            (w.get('cmd') or '')[:80]))
+    return 0
+
+
+def cmd_log(a):
+    rows = [r for r in pt.read_tsv(TSV, COLS) if not a.lane or r['lane'] == a.lane]
+    rows = rows[-a.n:] if a.n > 0 else rows
+    if a.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    print('%-24s %-16s %-13s %4s %9s %9s %9s  %s' % ('start_utc', 'lane', 'status', 'rc', 'wall_s', 'maxrss_mb',
+                                                    'tree_mb', 'cmd'))
+    for r in rows:
+        print('%-24s %-16s %-13s %4s %9s %9s %9s  %s' % (r['start_utc'], r['lane'][:16], r['status'], r['rc'],
+                                                        r['wall_s'], r['maxrss_mb'], r['peak_tree_rss_mb'],
+                                                        r['cmd'][:70]))
+    return 0
+
+
+def usage(msg):
+    sys.stderr.write(msg + '\n')
+    return 2
+
+
+def default_slots():
+    """SATQ_SLOTS if set (ValueError if it is not a whole number), else the number of performance cores (Apple
+    silicon: solver jobs then never have to run on efficiency cores), else half the logical CPUs; at least 1."""
+    v = os.environ.get('SATQ_SLOTS', '').strip()
+    if v:
+        return int(v)
+    try:
+        out = subprocess.run(['/usr/sbin/sysctl', '-n', 'hw.perflevel0.physicalcpu'], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True, timeout=10).stdout.strip()
+        if out.isdigit() and int(out) > 0:
+            return int(out)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='satq', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--version', action='version', version='satq %s' % pt.__version__)
+    sub = ap.add_subparsers(dest='verb')
+    r = sub.add_parser('run', help='run a job (see above)')
+    r.add_argument('--lane', required=True, help='label for this line of work (shown in status, log and lanereg)')
+    r.add_argument('--mem-gb', type=float, required=True, help='memory the job may need at its peak, GB')
+    r.add_argument('--cap', type=float, required=True, help='hard wall-clock cap in seconds')
+    r.add_argument('--nice', type=int, default=15, help='niceness of the job (default 15)')
+    r.add_argument('--slots', type=int, default=None,
+                   help='machine-wide slots to share (default: env SATQ_SLOTS, else the number of performance '
+                        'cores, else half the logical CPUs)')
+    r.add_argument('--grace', type=float, default=30.0, help='seconds between SIGTERM and SIGKILL (default 30)')
+    r.add_argument('--heartbeat', default='', help='file the job touches while alive (registered with lanereg; '
+                                                  'exported as LANE_HEARTBEAT)')
+    r.add_argument('--admit-timeout', type=float, default=None,
+                   help='give up (exit 75) if not started after this many seconds (default: wait as long as it takes)')
+    r.add_argument('--mem-recheck', type=float, default=15.0, help='seconds between memory checks (default 15)')
+    r.add_argument('--reserve-gb', type=float, default=None,
+                   help='memory always left free, GB (default: env SATQ_RESERVE_GB, else 4)')
+    r.add_argument('--ok-rc', default=None, type=lambda v: {int(x) for x in v.split(',') if x.strip()},
+                   help='comma-separated exit codes logged as status ok (others fail); default: 0 is ok, and for SAT '
+                        'solvers (cadical, kissat, ...) 10/20/0 are logged as sat/unsat/unknown')
+    r.add_argument('cmd', nargs=argparse.REMAINDER, help='-- CMD [ARGS...]')
+    s = sub.add_parser('status', help='slots, memory, running and waiting jobs')
+    s.add_argument('--slots', type=int, default=None,
+                   help='slots to show even if never used (default: as for run)')
+    s.add_argument('--json', action='store_true')
+    lg = sub.add_parser('log', help='recent rows of satq.tsv')
+    lg.add_argument('-n', type=int, default=20, help='rows to show (0 = all)')
+    lg.add_argument('--lane', default='')
+    lg.add_argument('--json', action='store_true')
+    a = ap.parse_args(argv)
+    err = pt.setup_error('satq')
+    if err:
+        return usage('satq: ' + err)
+    if getattr(a, 'slots', 0) is None:
+        try:
+            a.slots = default_slots()
+        except ValueError:
+            return usage('satq: SATQ_SLOTS must be a whole number (got %r)' % os.environ.get('SATQ_SLOTS'))
+    if getattr(a, 'reserve_gb', 0) is None:
+        try:
+            a.reserve_gb = float(os.environ.get('SATQ_RESERVE_GB', '').strip() or 4.0)
+        except ValueError:
+            return usage('satq: SATQ_RESERVE_GB must be a number (got %r)' % os.environ.get('SATQ_RESERVE_GB'))
+    if a.verb == 'run':
+        return cmd_run(a)
+    try:
+        if a.verb == 'status':
+            return cmd_status(a)
+        if a.verb == 'log':
+            return cmd_log(a)
+    except pt.SnapshotError as e:
+        say('cannot list processes: %s' % e)
+        return 1
+    ap.print_help()
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

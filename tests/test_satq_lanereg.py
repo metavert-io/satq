@@ -1,0 +1,851 @@
+"""Tests for satq and lanereg, with toy jobs only (sleep, yes, small Python process trees): no solver is needed.
+
+Every test uses its own SATQ_HOME and SATQ_LOCKS under OUT, so your real slots, satq.tsv and lanes.tsv are never
+touched, and one test's reap can never see another test's jobs. Runs that are not about memory pass --reserve-gb 0,
+so they do not depend on how much memory the machine has free. A harmless process whose command line holds MARKER
+(made protected through SATQ_PROTECT) stands in for an agent or a system process. The tools run with the same
+Python as this file:
+
+    python3 -I tests/test_satq_lanereg.py -v
+    /usr/bin/python3 -I tests/test_satq_lanereg.py -v        # macOS's own Python 3.9
+OUT: $SATQ_TEST_OUT, else a new temporary folder. macOS only.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+T = os.path.dirname(HERE)
+SATQ, LANEREG = os.path.join(T, 'satq'), os.path.join(T, 'lanereg')
+PY = sys.executable
+OUT = os.environ.get('SATQ_TEST_OUT') or tempfile.mkdtemp(prefix='satq-test-')
+MARKER = 'satq-test-protected-4f1c'
+# set before proctree is imported (it reads them once), and inherited by every tool the tests start
+os.environ['SATQ_PROTECT'] = MARKER
+os.environ['SATQ_HOME'] = os.path.join(OUT, 'unused-home')       # this process never writes there; never your own
+for _k in ('SATQ_LOCKS', 'SATQ_PS', 'SATQ_SLOTS', 'SATQ_RESERVE_GB', 'LANE_HEARTBEAT'):
+    os.environ.pop(_k, None)
+sys.path.insert(0, T)
+import proctree as pt  # noqa: E402   (only its pure helpers and explicit paths are used here)
+
+RUN = ['run', '--reserve-gb', 0, '--admit-timeout', 120]
+SATQ_COLS = ['start_utc', 'end_utc', 'lane', 'status', 'rc', 'wall_s', 'wait_s', 'cap_s', 'mem_gb', 'maxrss_mb',
+             'peak_tree_rss_mb', 'cpu_s', 'slot', 'pid', 'cwd', 'cmd']
+
+TREE = r'''
+import os, signal, subprocess, sys, time
+# usage: tree.py PIDFILE EXIT_AFTER_S   (EXIT_AFTER_S = 0: never exit by itself)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+gc = "import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); %s time.sleep(1000)"
+g1 = subprocess.Popen([sys.executable, '-c', gc % ''])                 # stays in the job's process group
+g2 = subprocess.Popen([sys.executable, '-c', gc % 'os.setsid();'])     # leaves it (own session)
+with open(sys.argv[1] + '.tmp', 'w') as f:
+    f.write('%d %d %d' % (os.getpid(), g1.pid, g2.pid))
+os.rename(sys.argv[1] + '.tmp', sys.argv[1])
+t = float(sys.argv[2])
+time.sleep(t if t > 0 else 1000)
+'''
+
+# the main process starts E (own session, ignores SIGTERM) and exits after 2.6 s; E starts G 3.5 s after it began,
+# i.e. after the main process is gone and E has lost its parent: G is found only as a child of a remembered process
+ESCAPE = r'''
+import os, subprocess, sys, time
+e_code = ("import os, signal, subprocess, sys, time\n"
+          "os.setsid(); signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(3.5)\n"
+          "g = subprocess.Popen([sys.executable, '-c', 'import signal, time; "
+          "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(1000)'])\n"
+          "open(sys.argv[1] + '.tmp', 'w').write(str(g.pid)); os.rename(sys.argv[1] + '.tmp', sys.argv[1])\n"
+          "time.sleep(1000)\n")
+e = subprocess.Popen([sys.executable, '-c', e_code, sys.argv[1] + '.g'])
+open(sys.argv[1] + '.e', 'w').write(str(e.pid))
+time.sleep(2.6)
+'''
+
+STAMP = r'''
+import fcntl, sys, time
+def mark(what):
+    with open(sys.argv[1], 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX); f.write('%.3f %s\n' % (time.time(), what))
+mark('start'); time.sleep(float(sys.argv[2])); mark('end')
+'''
+
+DUMMY_PROTECTED = [PY, '-c', 'import time; time.sleep(120)', MARKER]    # a harmless "protected" process
+
+
+def home(name):
+    d = os.path.join(OUT, name)
+    os.makedirs(os.path.join(d, 'locks'), exist_ok=True)
+    env = dict(os.environ, SATQ_HOME=d, SATQ_LOCKS=os.path.join(d, 'locks'))
+    return d, env
+
+
+def poll(fn, timeout, every=0.2):
+    """Call fn() until it returns something true, for at most `timeout` seconds; returns its last value."""
+    end = time.time() + timeout
+    while True:
+        v = fn()
+        if v or time.time() >= end:
+            return v
+        time.sleep(every)
+
+
+def tool(env, path, *args, timeout=180):
+    return subprocess.run([PY, '-I', path] + [str(x) for x in args], env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
+
+
+def start(env, path, *args):
+    return subprocess.Popen([PY, '-I', path] + [str(x) for x in args], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, universal_newlines=True)
+
+
+def alive(pid):
+    out = subprocess.run(['/bin/ps', '-o', 'stat=', '-p', str(pid)], stdout=subprocess.PIPE,
+                         universal_newlines=True).stdout.strip()
+    return bool(out) and 'Z' not in out
+
+
+def wait_file(path, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        if os.path.exists(path):
+            return read(path)
+        time.sleep(0.1)
+    raise AssertionError('no %s after %ss' % (path, timeout))
+
+
+def wait_dead(pids, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end and any(alive(p) for p in pids):
+        time.sleep(0.2)
+    return [p for p in pids if alive(p)]
+
+
+def tsv(d):
+    return pt.read_tsv(os.path.join(d, 'satq.tsv'), SATQ_COLS)
+
+
+def lanes(env, *args):
+    r = tool(env, LANEREG, *args)
+    assert r.returncode in (0, 1), r.stderr
+    return r
+
+
+def write(d, name, text):
+    p = os.path.join(d, name)
+    with open(p, 'w') as f:
+        f.write(text)
+    return p
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def finish(job, timeout=120):
+    """Wait for a started tool; returns (rc, stderr) and closes its pipes."""
+    out, err = job.communicate(timeout=timeout)
+    return job.returncode, err
+
+
+def one_line(s):
+    return s.strip().replace('\n', ' | ')
+
+
+class TestSatq(unittest.TestCase):
+    def test_slot_limit_3_slots_5_jobs(self):
+        d, env = home('slots')
+        stamp, log = write(d, 'stamp.py', STAMP), os.path.join(d, 'stamps.log')
+        jobs = [start(env, SATQ, *RUN, '--lane', 't-slots', '--slots', 3, '--mem-gb', 0, '--cap', 60, '--grace', 2,
+                      '--', PY, '-I', stamp, log, 4) for _ in range(5)]
+
+        def status():
+            return json.loads(tool(env, SATQ, 'status', '--slots', 3, '--json').stdout)
+        st = poll(lambda: (lambda s: s if (s['busy'], len(s['waiting'])) == (3, 2) else None)(status()), 3.5) \
+            or status()
+        done = [finish(j) for j in jobs]
+        rcs, errs = [x[0] for x in done], [x[1] for x in done]
+        self.assertEqual(rcs, [0] * 5, errs)
+        print('    status while full: %d busy of %d slots, %d waiting' % (st['busy'], len(st['slots']),
+                                                                       len(st['waiting'])), file=sys.stderr)
+        self.assertEqual(st['busy'], 3)
+        self.assertEqual(len(st['waiting']), 2)
+        self.assertTrue(all(w['phase'] == 'waiting for a slot' for w in st['waiting']))
+        ev = sorted((float(t), 1 if w == 'start' else -1) for t, w in (l.split() for l in read(log).splitlines()))
+        run, peak = 0, 0
+        for _, x in sorted(ev, key=lambda e: (e[0], e[1])):   # an end at the same instant counts first
+            run += x
+            peak = max(peak, run)
+        print('    peak concurrency %d (5 jobs, 3 slots); %d starts' % (peak, sum(x == 1 for _, x in ev)), file=sys.stderr)
+        self.assertEqual(peak, 3)
+        rows = tsv(d)
+        self.assertEqual(len(rows), 5)
+        self.assertEqual({r['status'] for r in rows}, {'ok'})
+        self.assertTrue({r['slot'] for r in rows} <= {'0', '1', '2'})
+        self.assertEqual(sum(float(r['wait_s']) > 1.0 for r in rows), 2)     # two jobs queued for a slot
+
+    def test_cap_kills_tree_including_escaped_grandchild(self):
+        d, env = home('cap-tree')
+        tree, pidf = write(d, 'tree.py', TREE), os.path.join(d, 'tree.pids')
+        t = time.time()
+        r = tool(env, SATQ, *RUN, '--lane', 't-cap', '--mem-gb', 0, '--cap', 3, '--grace', 2, '--', PY, '-I', tree,
+                 pidf, 0)
+        el = time.time() - t
+        pids = [int(x) for x in read(pidf).split()]
+        print('    capped run: rc %d after %.1fs; tree %s; %s' % (r.returncode, el, pids, one_line(r.stderr)[-300:]),
+              file=sys.stderr)
+        self.assertEqual(r.returncode, 124)
+        self.assertLess(el, 3 + 2 + 8)
+        self.assertEqual(wait_dead(pids, 5), [])
+        self.assertIn('SIGKILL', r.stderr)            # every process ignored SIGTERM
+        row = tsv(d)[-1]
+        self.assertEqual((row['status'], row['lane']), ('capped', 't-cap'))
+
+    def test_job_exit_leaves_strays_which_are_stopped(self):
+        d, env = home('strays')
+        tree, pidf = write(d, 'tree.py', TREE), os.path.join(d, 'tree.pids')
+        r = tool(env, SATQ, *RUN, '--lane', 't-strays', '--mem-gb', 0, '--cap', 60, '--grace', 2, '--', PY, '-I',
+                 tree, pidf, 7)
+        pids = [int(x) for x in read(pidf).split()]
+        print('    job exited after 7 s: rc %d; tree %s; %s' % (r.returncode, pids, one_line(r.stderr)[-200:]),
+              file=sys.stderr)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn('left 2 process(es) running', r.stderr)
+        self.assertEqual(wait_dead(pids, 5), [])
+        self.assertEqual(tsv(d)[-1]['status'], 'ok')
+
+    def test_child_of_an_escaped_orphan_is_stopped(self):
+        d, env = home('escape')
+        esc, base = write(d, 'escape.py', ESCAPE), os.path.join(d, 'esc')
+        r = tool(env, SATQ, *RUN, '--lane', 't-escape', '--mem-gb', 0, '--cap', 60, '--grace', 4, '--', PY, '-I',
+                 esc, base)
+        e, g = int(read(base + '.e')), int(wait_file(base + '.g', 5))
+        print('    escaped E %d and its later child G %d: rc %d; %s' % (e, g, r.returncode, one_line(r.stderr)[-250:]),
+              file=sys.stderr)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(wait_dead([e, g], 5), [])
+
+    def test_two_core_busy_loop_capped_and_niced(self):
+        d, env = home('busy')
+        pidf = os.path.join(d, 'yes.pids')
+        job = start(env, SATQ, *RUN, '--lane', 't-busy', '--mem-gb', 0, '--cap', 3, '--grace', 2, '--nice', 15,
+                    '--', '/bin/sh', '-c', 'yes >/dev/null & echo $! >>%s; yes >/dev/null & echo $! >>%s; wait'
+                    % (pidf, pidf))
+        poll(lambda: os.path.exists(pidf) and len(read(pidf).split()) == 2, 2.5, 0.1)
+        pids = [int(x) for x in read(pidf).split()]
+        ps = subprocess.run(['/bin/ps', '-o', 'pid=,ni=,%cpu=', '-p', ','.join(map(str, pids))],
+                            stdout=subprocess.PIPE, universal_newlines=True).stdout
+        rc, _ = finish(job, 60)
+        print('    busy loop: %s; rc %d' % (' / '.join(l.strip() for l in ps.splitlines()), rc), file=sys.stderr)
+        self.assertEqual(len(pids), 2)
+        self.assertEqual([int(l.split()[1]) for l in ps.splitlines()], [15, 15])
+        self.assertEqual(rc, 124)
+        self.assertEqual(wait_dead(pids, 5), [])
+        row = tsv(d)[-1]
+        self.assertEqual(row['status'], 'capped')
+        self.assertGreaterEqual(float(row['wall_s']), 3.0)
+
+    def test_memory_gate_waits_then_gives_up(self):
+        d, env = home('mem')
+        marker = os.path.join(d, 'ran')
+        job = start(env, SATQ, 'run', '--lane', 't-mem', '--mem-gb', 100000, '--cap', 5, '--admit-timeout', 5,
+                    '--mem-recheck', 1, '--', '/usr/bin/touch', marker)
+
+        def status():
+            return json.loads(tool(env, SATQ, 'status', '--json').stdout)
+        st = poll(lambda: (lambda s: s if s['waiting'] else None)(status()), 3.5) or status()
+        rc, err = finish(job, 60)
+        print('    impossible memory: rc %d; waiting phases seen: %s; %s' % (
+            rc, [w['phase'] for w in st['waiting']], one_line(err)), file=sys.stderr)
+        self.assertEqual(rc, 75)
+        self.assertEqual([w['phase'] for w in st['waiting']], ['waiting for memory'])
+        self.assertIn('waiting for memory', err)
+        self.assertFalse(os.path.exists(marker))
+        row = tsv(d)[-1]
+        self.assertEqual((row['status'], row['rc'], row['wall_s']), ('admit-timeout', '75', '0'))
+        self.assertGreaterEqual(float(row['wait_s']), 4.5)
+
+    def test_memory_promised_to_running_jobs_counts(self):
+        d, env = home('promise')
+        avail = json.loads(tool(env, SATQ, 'status', '--json').stdout)['available_gb']
+        if avail is None or avail < 12:
+            self.skipTest('only %s GB available now' % avail)
+        j1 = start(env, SATQ, 'run', '--admit-timeout', 30, '--lane', 't-promise', '--mem-gb', 6, '--cap', 30,
+                   '--grace', 1, '--', '/bin/sleep', 12)
+
+        def status():
+            return json.loads(tool(env, SATQ, 'status', '--json').stdout)
+        st = poll(lambda: (lambda s: s if s['promised_gb'] >= 5.5 else None)(status()), 5) or status()
+        want = max(0.5, st['available_gb'] - 4 - 1.5)    # fits by 1.5 GB if nothing were promised; not with 6 GB
+        r2 = tool(env, SATQ, 'run', '--lane', 't-promise', '--mem-gb', '%.1f' % want, '--cap', 5,
+                  '--admit-timeout', 3, '--mem-recheck', 1, '--', '/usr/bin/true')
+        rc1, err1 = finish(j1, 60)
+        print('    promised %.1f GB while job 1 runs; job 2 asking %.1f GB of %.1f GB: rc %d' % (
+            st['promised_gb'], want, st['available_gb'], r2.returncode), file=sys.stderr)
+        self.assertEqual(rc1, 0, err1)
+        self.assertGreaterEqual(st['promised_gb'], 5.5)
+        self.assertEqual(r2.returncode, 75)
+
+    def test_sigterm_to_satq_stops_the_job(self):
+        d, env = home('abort')
+        tree, pidf = write(d, 'tree.py', TREE), os.path.join(d, 'tree.pids')
+        job = start(env, SATQ, *RUN, '--lane', 't-abort', '--mem-gb', 0, '--cap', 120, '--grace', 2, '--', PY, '-I',
+                    tree, pidf, 0)
+        pids = [int(x) for x in wait_file(pidf).split()]
+        time.sleep(0.5)
+        t = time.time()
+        job.send_signal(signal.SIGTERM)
+        rc, _ = finish(job, 60)
+        print('    SIGTERM to satq: rc %d after %.1fs' % (rc, time.time() - t), file=sys.stderr)
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        self.assertEqual(wait_dead(pids, 5), [])
+        self.assertEqual(tsv(d)[-1]['status'], 'aborted')
+
+    def test_signal_during_cap_cleanup_shortens_grace(self):
+        d, env = home('hurry')
+        tree, pidf = write(d, 'tree.py', TREE), os.path.join(d, 'tree.pids')
+        job = start(env, SATQ, *RUN, '--lane', 't-hurry', '--mem-gb', 0, '--cap', 2, '--grace', 60, '--', PY, '-I',
+                    tree, pidf, 0)
+        pids = [int(x) for x in wait_file(pidf).split()]
+        time.sleep(3.5)                      # the cap has passed: satq is in its 60 s grace period
+        t = time.time()
+        job.send_signal(signal.SIGTERM)
+        rc, err = finish(job, 90)
+        el = time.time() - t
+        print('    SIGTERM during a 60 s grace: rc %d after %.1fs' % (rc, el), file=sys.stderr)
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        self.assertLess(el, 10 + 5 + 5)
+        self.assertEqual(wait_dead(pids, 5), [])
+        self.assertEqual(tsv(d)[-1]['status'], 'aborted')
+
+    def test_cap_still_enforced_when_ps_fails(self):
+        d, env = home('nops')
+        env['SATQ_PS'] = '/usr/bin/false'
+        pidf = os.path.join(d, 'job.pid')
+        t = time.time()
+        r = tool(env, SATQ, *RUN, '--lane', 't-nops', '--mem-gb', 0, '--cap', 2, '--grace', 1, '--', '/bin/sh', '-c',
+                 'echo $$ > %s; trap "" TERM; /bin/sleep 300' % pidf)
+        el = time.time() - t
+        job = int(read(pidf))
+        print('    ps failing: rc %d after %.1fs; %s' % (r.returncode, el, one_line(r.stderr)[-250:]), file=sys.stderr)
+        self.assertEqual(r.returncode, 124)
+        self.assertEqual(wait_dead([job], 5), [])
+        self.assertLess(el, 2 + 1 + 5 + 8)
+        self.assertIn('cannot list processes', r.stderr)
+        self.assertEqual(tsv(d)[-1]['status'], 'capped')
+
+    def test_protected_member_of_the_job_group_is_never_signalled(self):
+        d, env = home('protgroup')
+        pidf = os.path.join(d, 'dummy.pid')
+        launch = write(d, 'launch.sh', "'%s' -c 'import time; time.sleep(120)' %s </dev/null >/dev/null 2>&1 &"
+                                       "\necho $! > %s\ntrap '' TERM\n/bin/sleep 300\n" % (PY, MARKER, pidf))
+        r = tool(env, SATQ, *RUN, '--lane', 't-protgroup', '--mem-gb', 0, '--cap', 2, '--grace', 1, '--', '/bin/sh',
+                 launch)
+        dummy = int(read(pidf))
+        self.addCleanup(lambda: alive(dummy) and os.kill(dummy, signal.SIGKILL))
+        lst = json.loads(lanes(env, 'list', '--json').stdout)
+        print('    protected process in the job group: rc %d, alive %s; still registered: %s; %s' % (
+            r.returncode, alive(dummy), [(e['source'], e['procs']) for e in lst], one_line(r.stderr)[-160:]),
+            file=sys.stderr)
+        self.assertEqual(r.returncode, 124)
+        self.assertTrue(alive(dummy))               # never signalled, not even by the SIGKILL of the group
+        self.assertIn('not signalled (protected): %d' % dummy, r.stderr)
+        self.assertEqual([(e['source'], e['procs']) for e in lst], [('satq', 1)])
+
+    def test_job_that_exits_at_once_but_leaves_a_process_stays_registered(self):
+        d, env = home('early')
+        slowps = write(d, 'slowps.sh', '#!/bin/sh\n/bin/sleep 0.3\nexec /bin/ps "$@"\n')   # the job is surely gone
+        os.chmod(slowps, 0o755)                                                       # before satq's first look
+        env['SATQ_PS'] = slowps
+        pidf = os.path.join(d, 'dummy.pid')
+        launch = write(d, 'launch.sh', "'%s' -c 'import time; time.sleep(120)' %s </dev/null >/dev/null 2>&1 &"
+                                       "\necho $! > %s\n" % (PY, MARKER, pidf))
+        r = tool(env, SATQ, *RUN, '--lane', 't-early', '--mem-gb', 0, '--cap', 30, '--grace', 1, '--', '/bin/sh',
+                 launch)
+        dummy = int(read(pidf))
+        self.addCleanup(lambda: alive(dummy) and os.kill(dummy, signal.SIGKILL))
+        lst = json.loads(lanes(env, 'list', '--json').stdout)
+        print('    job exited at once, left a protected process: rc %d; registered: %s' % (
+            r.returncode, [(e['source'], e['procs']) for e in lst]), file=sys.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(alive(dummy))
+        self.assertEqual([(e['source'], e['procs']) for e in lst], [('satq', 1)])
+
+    def test_hanging_ps_does_not_stretch_the_cap(self):
+        d, env = home('slowps')
+        slowps = write(d, 'slowps.sh', '#!/bin/sh\nexec /bin/sleep 30\n')
+        os.chmod(slowps, 0o755)
+        env['SATQ_PS'] = slowps
+        pidf = os.path.join(d, 'job.pid')
+        r = tool(env, SATQ, *RUN, '--lane', 't-slowps', '--mem-gb', 0, '--cap', 3, '--grace', 1, '--', '/bin/sh',
+                 '-c', 'echo $$ > %s; trap "" TERM; /bin/sleep 300' % pidf)
+        job = int(read(pidf))
+        row = tsv(d)[-1]
+        print('    ps hangs 30 s per call: rc %d, job wall %ss (cap 3, grace 1)' % (r.returncode, row['wall_s']),
+              file=sys.stderr)
+        self.assertEqual(r.returncode, 124)
+        self.assertEqual(wait_dead([job], 5), [])
+        self.assertLess(float(row['wall_s']), 3 + 1 + 5 + 6)
+
+    def test_spawn_error_usage_and_refusals(self):
+        d, env = home('errors')
+        r = tool(env, SATQ, *RUN, '--lane', 't-err', '--mem-gb', 0, '--cap', 5, '--nice', 0, '--',
+                 os.path.join(d, 'no-such-program'))
+        self.assertEqual(r.returncode, 127)
+        self.assertEqual(tsv(d)[-1]['status'], 'spawn-error')
+        bad = [['--lane', 'bad lane'], ['--cap', 0], ['--cap', 'nan'], ['--cap', 'inf'], ['--grace', 'inf'],
+               ['--mem-gb', 'nan'], ['--admit-timeout', 'inf']]
+        for extra in bad:
+            r = tool(env, SATQ, 'run', '--lane', 'x', '--mem-gb', 0, '--cap', 5, *extra, '--', '/usr/bin/true')
+            self.assertEqual(r.returncode, 2, (extra, r.stderr))
+        self.assertEqual(tool(env, SATQ, 'run', '--lane', 'x', '--mem-gb', 0, '--cap', 5).returncode, 2)
+        # refused, so nothing runs: a SATQ_PROTECT match, an app, system programs, agents (also run by an interpreter)
+        refused = [['/bin/echo', MARKER], ['/Applications/Example.app/Contents/MacOS/Example', '--help'],
+                   ['/usr/sbin/sysctl', '-a'], ['/usr/libexec/example'], ['claude', '-p', 'hi'],
+                   ['/opt/example/bin/codex', 'exec', 'hi'], ['node', '/opt/example/bin/gemini'],
+                   [PY, '/tmp/example/bin/aider']]
+        for cmd in refused:
+            r = tool(env, SATQ, *RUN, '--lane', 'x', '--mem-gb', 0, '--cap', 5, '--', *cmd)
+            self.assertEqual(r.returncode, 2, (cmd, r.stderr))
+            self.assertIn('refusing', r.stderr)
+        self.assertEqual(len(tsv(d)), 1)            # only the spawn error above was logged
+
+    def test_admit_timeout_zero_takes_a_free_slot(self):
+        d, env = home('zero')
+        r = tool(env, SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 0, '--lane', 't-zero', '--mem-gb', 0,
+                 '--cap', 5, '--', '/usr/bin/true')
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_tsv_rows_and_log(self):
+        d, env = home('tsv')
+        for code in (0, 3):
+            tool(env, SATQ, *RUN, '--lane', 't-tsv', '--mem-gb', 0.5, '--cap', 10, '--', '/bin/sh', '-c',
+                 'exit %d' % code)
+        lines = read(os.path.join(d, 'satq.tsv')).splitlines()
+        self.assertEqual(lines[0].split('\t'), SATQ_COLS)
+        rows = tsv(d)
+        self.assertEqual([(r['status'], r['rc']) for r in rows], [('ok', '0'), ('fail', '3')])
+        for r in rows:
+            self.assertEqual(len(r), len(SATQ_COLS))
+            self.assertRegex(r['start_utc'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$')
+            self.assertGreaterEqual(pt.utc_epoch(r['end_utc']), pt.utc_epoch(r['start_utc']))
+            float(r['wall_s']), float(r['maxrss_mb']), float(r['cpu_s'])
+            self.assertEqual(r['cmd'][:9], '/bin/sh -')
+        log = tool(env, SATQ, 'log', '-n', 1)
+        self.assertIn('fail', log.stdout)
+        self.assertEqual(len(json.loads(tool(env, SATQ, 'log', '--json', '--lane', 't-tsv').stdout)), 2)
+
+
+    def test_sat_solver_codes_and_ok_rc(self):
+        d, env = home('satcodes')
+        solver = os.path.join(d, 'cadical')
+        with open(solver, 'w') as f:
+            f.write('#!/bin/sh\nexit "$1"\n')
+        os.chmod(solver, 0o755)
+        for code in (10, 20, 0, 1):
+            r = tool(env, SATQ, *RUN, '--lane', 't-sat', '--mem-gb', 0.5, '--cap', 10, '--', 'nice', '-n', '5',
+                     solver, str(code))
+            self.assertEqual(r.returncode, code, r.stderr)          # satq's exit code stays the job's
+        tool(env, SATQ, *RUN, '--lane', 't-sat', '--mem-gb', 0.5, '--cap', 10, '--ok-rc', '0,3', '--',
+             '/bin/sh', '-c', 'exit 3')
+        tool(env, SATQ, *RUN, '--lane', 't-sat', '--mem-gb', 0.5, '--cap', 10, '--', '/bin/sh', '-c', 'exit 20')
+        got = [(r['status'], r['rc']) for r in tsv(d)]
+        self.assertEqual(got, [('sat', '10'), ('unsat', '20'), ('unknown', '0'), ('fail', '1'), ('ok', '3'),
+                               ('fail', '20')])
+
+class TestLanes(unittest.TestCase):
+    def test_satq_registers_its_jobs(self):
+        d, env = home('satq-reg')
+        job = start(env, SATQ, *RUN, '--lane', 't-reg', '--mem-gb', 0, '--cap', 30, '--heartbeat',
+                    os.path.join(d, 'hb'), '--', '/bin/sh', '-c', 'echo "$LANE_HEARTBEAT $SATQ_LANE" > %s; sleep 4'
+                    % os.path.join(d, 'env.txt'))
+        live = poll(lambda: json.loads(lanes(env, 'list', '--json', '--lane', 't-reg').stdout), 3)
+        self.assertEqual(finish(job, 60)[0], 0)
+        after = json.loads(lanes(env, 'list', '--json').stdout)
+        ended = json.loads(lanes(env, 'list', '--all', '--json').stdout)
+        self.assertEqual(len(live), 1)
+        e = live[0]
+        self.assertEqual((e['source'], e['leader'], e['state'], e['cap_s']), ('satq', True, 'running', 30.0))
+        self.assertEqual(e['heartbeat'], os.path.join(d, 'hb'))
+        self.assertEqual(read(os.path.join(d, 'env.txt')).split(), [os.path.join(d, 'hb'), 't-reg'])
+        self.assertEqual(after, [])
+        self.assertEqual([x['state'] for x in ended], ['ended'])
+        self.assertIn('satq ok rc=0', ended[0]['end'])
+        self.assertFalse(os.path.exists(os.path.join(d, 'lanes-seen', e['id'] + '.json')))   # dropped at the end
+
+    def test_satq_killed_job_keeps_slot_until_reaped(self):
+        d, env = home('orphan-satq')
+        job = start(env, SATQ, *RUN, '--lane', 't-orphan', '--slots', 1, '--mem-gb', 0, '--cap', 600, '--grace', 2,
+                    '--', '/bin/sleep', 300)
+        e = poll(lambda: json.loads(lanes(env, 'list', '--json').stdout), 10)[0]
+        self.addCleanup(lambda: alive(e['pid']) and os.kill(e['pid'], signal.SIGKILL))
+        job.kill()                      # SIGKILL: satq cannot clean up
+        job.wait()                      # (not communicate(): the orphaned job still holds satq's pipes)
+        job.stdout.close()
+        job.stderr.close()
+        time.sleep(0.5)
+        self.assertTrue(alive(e['pid']))
+        st = json.loads(tool(env, SATQ, 'status', '--slots', 1, '--json').stdout)
+        r = tool(env, SATQ, 'run', '--reserve-gb', 0, '--lane', 't-other', '--slots', 1, '--mem-gb', 0, '--cap', 5,
+                 '--admit-timeout', 3, '--', '/usr/bin/true')
+        stale = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        k = lanes(env, 'reap', '--stale', '--kill', '--grace', 2)
+        dead = wait_dead([e['pid']], 5)
+        r2 = tool(env, SATQ, 'run', '--reserve-gb', 0, '--lane', 't-other', '--slots', 1, '--mem-gb', 0, '--cap', 5,
+                  '--admit-timeout', 5, '--', '/usr/bin/true')
+        print('    satq SIGKILLed: slot busy=%s satq_alive=%s; second job rc %d; stale reasons %s; reap rc %d: %s; '
+              'after reap rc %d' % (st['slots'][0]['busy'], st['slots'][0]['satq_alive'], r.returncode,
+                                    stale[0]['reasons'] if stale else None, k.returncode, k.stdout.strip()[-40:],
+                                    r2.returncode), file=sys.stderr)
+        self.assertTrue(st['slots'][0]['busy'])
+        self.assertFalse(st['slots'][0]['satq_alive'])
+        self.assertEqual(r.returncode, 75)         # the orphaned job still holds the only slot
+        self.assertEqual(len(stale), 1)
+        self.assertIn('parent died', stale[0]['reasons'][0])
+        self.assertEqual(k.returncode, 0)
+        self.assertEqual(dead, [])
+        self.assertEqual(r2.returncode, 0)         # slot free again
+        self.assertEqual(json.loads(lanes(env, 'list', '--json').stdout), [])
+
+    def test_over_twice_cap_non_leader_tree(self):
+        d, env = home('cap2x')
+        p = subprocess.Popen(['/bin/sh', '-c', '/bin/sleep 300 & /bin/sleep 300 & wait'])   # in this test's group
+        kids = poll(lambda: (lambda k: k if len(k) == 2 else None)(
+            [q.pid for q in pt.snapshot().values() if q.ppid == p.pid]), 3, 0.1) or []
+        a = lanes(env, 'add', '--lane', 't-cap2x', '--pid', p.pid, '--cap', 2)
+        self.assertIn('not a process-group leader', a.stderr)
+        first = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        time.sleep(4)
+        stale = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        k = lanes(env, 'reap', '--stale', '--kill', '--grace', 2)
+        p.wait(timeout=10)
+        print('    non-leader sh + %d sleeps, cap 2 s: stale after 5 s: %s; reap: %s' % (
+            len(kids), stale[0]['reasons'] if stale else None, k.stdout.strip().splitlines()[-1]), file=sys.stderr)
+        self.assertEqual(first, [])
+        self.assertEqual(len(kids), 2)
+        self.assertIn('over 2x cap', stale[0]['reasons'][0])
+        self.assertEqual(stale[0]['procs'], 3)
+        self.assertEqual(wait_dead([p.pid] + kids, 5), [])
+        self.assertTrue(alive(os.getpid()))        # our own process group was not signalled
+        self.assertEqual(json.loads(lanes(env, 'list', '--json').stdout), [])
+
+    def test_escaped_child_still_killed_after_its_parent_dies(self):
+        d, env = home('escapee')
+        pidf = os.path.join(d, 'c.pid')
+        code = ('import os, subprocess, sys, time\n'
+                'c = subprocess.Popen([sys.executable, "-c", "import os, signal, time; os.setsid(); '
+                'signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"])\n'
+                'open(sys.argv[1], "w").write(str(c.pid))\n'
+                'time.sleep(300)\n')
+        root = subprocess.Popen([PY, '-c', code, pidf])       # dies on SIGTERM; its child ignores it
+        child = int(wait_file(pidf))
+        time.sleep(0.3)
+        lanes(env, 'add', '--lane', 't-escapee', '--pid', root.pid, '--cap', 1)
+        time.sleep(2.5)
+        k = lanes(env, 'reap', '--stale', '--kill', '--grace', 2)
+        root.wait(timeout=10)
+        print('    root killed by SIGTERM, escaped child ignores it: %s' % one_line(k.stderr)[-200:], file=sys.stderr)
+        self.assertEqual(k.returncode, 0, k.stderr)
+        self.assertEqual(wait_dead([child], 5), [])
+        self.assertIn('SIGKILL', k.stderr)
+
+    def test_heartbeat(self):
+        d, env = home('hb')
+        hb = os.path.join(d, 'hb')
+        open(hb, 'w').close()
+        old = time.time() - 7200
+        os.utime(hb, (old, old))         # an old file left from an earlier run
+        p = subprocess.Popen(['/bin/sleep', '300'], start_new_session=True)
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        lanes(env, 'add', '--lane', 't-hb', '--pid', p.pid, '--cap', 1000, '--heartbeat', hb)
+        fresh = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        time.sleep(2.5)
+        stale = json.loads(lanes(env, 'reap', '--stale', '--heartbeat-min', 0.03, '--json').stdout)
+        os.utime(hb, None)
+        touched = json.loads(lanes(env, 'reap', '--stale', '--heartbeat-min', 0.03, '--json').stdout)
+        time.sleep(2.5)
+        k = lanes(env, 'reap', '--stale', '--heartbeat-min', 0.03, '--kill', '--grace', 2)
+        p.wait(timeout=10)
+        print('    heartbeat: old file at registration -> %s; 2.5 s without a touch -> %s' % (
+            fresh, stale[0]['reasons'] if stale else None), file=sys.stderr)
+        self.assertEqual(fresh, [])                  # counts from registration, not from the old mtime
+        self.assertIn('heartbeat 0:00:0', stale[0]['reasons'][0])
+        self.assertEqual(touched, [])
+        self.assertEqual(k.returncode, 0)
+        self.assertFalse(alive(p.pid))
+
+    def test_parent_died(self):
+        d, env = home('parent')
+        par = subprocess.Popen([PY, '-c', 'import subprocess, sys, time; c = subprocess.Popen(["/bin/sleep", "300"]); '
+                                'print(c.pid, flush=True); time.sleep(300)'], stdout=subprocess.PIPE,
+                               universal_newlines=True)
+        child = int(par.stdout.readline())
+        par.stdout.close()
+        self.addCleanup(lambda: alive(child) and os.kill(child, signal.SIGKILL))
+        lanes(env, 'add', '--lane', 't-parent', '--pid', child, '--cap', 1000)
+        before = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        par.kill()
+        par.wait()
+        time.sleep(0.5)
+        stale = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        k = lanes(env, 'reap', '--stale', '--kill', '--grace', 2)
+        print('    parent killed: %s' % (stale[0]['reasons'] if stale else None), file=sys.stderr)
+        self.assertEqual(before, [])
+        self.assertIn('parent died (ppid 1: %d)' % child, stale[0]['reasons'])
+        self.assertEqual(k.returncode, 0)
+        self.assertEqual(wait_dead([child], 5), [])
+
+    def test_dead_leader_group_members_are_found(self):
+        d, env = home('leader')
+        go = os.path.join(d, 'go')
+        lead = subprocess.Popen([PY, '-c', 'import os, subprocess, sys, time\n'
+                                 'cs = [subprocess.Popen(["/bin/sleep", "300"]) for _ in range(2)]\n'
+                                 'print(" ".join(str(c.pid) for c in cs), flush=True)\n'
+                                 'while not os.path.exists(sys.argv[1]): time.sleep(0.1)\n', go],
+                                stdout=subprocess.PIPE, universal_newlines=True, start_new_session=True)
+        kids = [int(x) for x in lead.stdout.readline().split()]
+        lead.stdout.close()
+        self.addCleanup(lambda: [os.kill(k, signal.SIGKILL) for k in kids if alive(k)])
+        lanes(env, 'add', '--lane', 't-leader', '--pid', lead.pid, '--cap', 1000)
+        open(go, 'w').close()
+        lead.wait(timeout=10)
+        time.sleep(0.5)
+        lst = json.loads(lanes(env, 'list', '--json').stdout)
+        stale = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        k = lanes(env, 'reap', '--stale', '--kill', '--grace', 2)
+        print('    leader exited, its group lives on: list %s; reasons %s' % (
+            [(x['state'], x['procs']) for x in lst], stale[0]['reasons'] if stale else None), file=sys.stderr)
+        self.assertEqual([(x['state'], x['procs']) for x in lst], [('running', 2)])
+        self.assertIn('parent died', stale[0]['reasons'][0])
+        self.assertEqual(k.returncode, 0)
+        self.assertEqual(wait_dead(kids, 5), [])
+
+    def test_reused_group_number_is_not_adopted(self):
+        # a new session leader starts two sleeps in its group and exits: a group that lives on without its leader
+        d, env = home('reuse')
+        x = subprocess.Popen([PY, '-c', 'import subprocess; cs = [subprocess.Popen(["/bin/sleep", "300"]) '
+                              'for _ in range(2)]; print(" ".join(str(c.pid) for c in cs), flush=True)'],
+                             stdout=subprocess.PIPE, universal_newlines=True, start_new_session=True)
+        kids = [int(v) for v in x.stdout.readline().split()]
+        x.stdout.close()
+        x.wait()
+        self.addCleanup(lambda: [os.kill(k, signal.SIGKILL) for k in kids if alive(k)])
+        # an old entry for an earlier process that had the same pid (other start time), registered as a group leader
+        pt.append_tsv(os.path.join(d, 'lanes.tsv'), pt.LANE_COLS, {
+            'utc': '2026-11-01T00:00:00.000Z', 'event': 'add', 'id': '%d.1' % x.pid, 'lane': 't-old', 'pid': x.pid,
+            'pgid': x.pid, 'leader': 1, 'lstart': 'Sun Nov 1 00:00:00 2026', 'cap_s': 1, 'heartbeat': '',
+            'detached': 0, 'source': 'manual', 'supervisor': '', 'cmd': 'an older job', 'note': ''})
+        lst = json.loads(lanes(env, 'list', '--all', '--json').stdout)
+        stale = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        k = lanes(env, 'reap', '--stale', '--kill', '--grace', 1)
+        print('    old entry, group number now used by others: %s; stale %s' % (
+            [(e['state'], e['procs']) for e in lst], stale), file=sys.stderr)
+        self.assertEqual([(e['state'], e['procs']) for e in lst], [('exited', 0)])
+        self.assertEqual(stale, [])
+        self.assertEqual(k.returncode, 0)
+        self.assertEqual([k_ for k_ in kids if alive(k_)], kids)     # untouched
+
+    def test_protected_process_reported_and_entry_kept(self):
+        d, env = home('keep')
+        launch = write(d, 'launch.sh', "'%s' -c 'import time; time.sleep(120)' %s &\n/bin/sleep 300 &\n"
+                                       "wait\n" % (PY, MARKER))   # sh's own command line (/bin/sh launch.sh) stays plain
+        sh = subprocess.Popen(['/bin/sh', launch])
+        dummy = poll(lambda: [q.pid for q in pt.snapshot().values() if q.ppid == sh.pid and MARKER in q.command], 5,
+                     0.1)[0]
+        self.addCleanup(lambda: alive(dummy) and os.kill(dummy, signal.SIGKILL))
+        lanes(env, 'add', '--lane', 't-keep', '--pid', sh.pid, '--cap', 1)
+        time.sleep(2.5)
+        k = lanes(env, 'reap', '--stale', '--kill', '--grace', 1)
+        sh.wait(timeout=10)
+        lst = json.loads(lanes(env, 'list', '--json').stdout)
+        print('    protected child: reap rc %d (%s); still listed: %s' % (
+            k.returncode, one_line(k.stdout)[-90:], [(e['state'], e['procs']) for e in lst]), file=sys.stderr)
+        self.assertEqual(k.returncode, 1)
+        self.assertIn('protected, not signalled: %d' % dummy, k.stdout)
+        self.assertTrue(alive(dummy))
+        self.assertEqual([(e['state'], e['procs']) for e in lst], [('running', 1)])   # stays registered
+        os.kill(dummy, signal.SIGKILL)
+
+    def test_protected_child_that_appears_during_cleanup_keeps_the_entry(self):
+        d, env = home('late-child')
+        pidf = os.path.join(d, 'dummy.pid')
+        code = ('import os, signal, subprocess, sys, time\n'      # (its own command line must not hold MARKER)
+                'def on_term(*a):\n'
+                '    c = subprocess.Popen([sys.executable, "-c", "import os, time; os.setsid(); time.sleep(120)", '
+                '%r + %r], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, '
+                'stderr=subprocess.DEVNULL)\n'
+                '    open(sys.argv[1], "w").write(str(c.pid))\n'
+                '    time.sleep(1.5)\n'
+                '    sys.exit(0)\n'
+                'signal.signal(signal.SIGTERM, on_term)\n'
+                'time.sleep(300)\n') % (MARKER[:10], MARKER[10:])
+        self.assertNotIn(MARKER, code)
+        root = subprocess.Popen([PY, '-c', code, pidf])
+        self.addCleanup(lambda: (root.kill(), root.wait()))
+        time.sleep(0.5)
+        self.assertEqual(lanes(env, 'add', '--lane', 't-late', '--pid', root.pid, '--cap', 1).returncode, 0)
+        time.sleep(2.5)
+        k = lanes(env, 'reap', '--stale', '--kill', '--grace', 4)
+        root.wait(timeout=10)
+        dummy = int(read(pidf))
+        self.addCleanup(lambda: alive(dummy) and os.kill(dummy, signal.SIGKILL))
+        lst = json.loads(lanes(env, 'list', '--json').stdout)
+        print('    protected child started during the grace period: reap rc %d; still registered: %s' % (
+            k.returncode, [(e['state'], e['procs']) for e in lst]), file=sys.stderr)
+        self.assertEqual(k.returncode, 1)
+        self.assertTrue(alive(dummy))
+        self.assertEqual([(e['state'], e['procs']) for e in lst], [('running', 1)])
+
+    def test_refusals_and_idempotence(self):
+        d, env = home('refuse')
+        self.assertEqual(lanes(env, 'add', '--lane', 'x', '--pid', 1, '--cap', 10).returncode, 1)
+        dead = subprocess.Popen(['/usr/bin/true'])
+        dead.wait()
+        self.assertEqual(lanes(env, 'add', '--lane', 'x', '--pid', dead.pid, '--cap', 10).returncode, 1)
+        # this test process is lanereg's parent: an ancestor's tree holds the caller's other work
+        r = lanes(env, 'add', '--lane', 'x', '--pid', os.getpid(), '--cap', 10)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('ancestor', r.stderr)
+        # a protected process (here: its command line matches SATQ_PROTECT) is never registered
+        pub = subprocess.Popen(DUMMY_PROTECTED, start_new_session=True)
+        time.sleep(0.3)
+        r = lanes(env, 'add', '--lane', 'x', '--pid', pub.pid, '--cap', 10)
+        pub.kill()
+        pub.wait()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('refusing', r.stderr)
+        # ppid 1 needs --detached; detached jobs are not orphans by themselves
+        sh = subprocess.run(['/bin/sh', '-c', '/bin/sleep 300 >/dev/null 2>&1 & echo $!'], stdout=subprocess.PIPE,
+                            universal_newlines=True)
+        orphan = int(sh.stdout)
+        self.addCleanup(lambda: alive(orphan) and os.kill(orphan, signal.SIGKILL))
+        time.sleep(0.3)
+        r1 = lanes(env, 'add', '--lane', 'x', '--pid', orphan, '--cap', 1000)
+        r2 = lanes(env, 'add', '--lane', 'x', '--pid', orphan, '--cap', 1000, '--detached')
+        r3 = lanes(env, 'add', '--lane', 'x', '--pid', orphan, '--cap', 1000, '--detached')
+        stale = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
+        self.assertEqual(r1.returncode, 1)
+        self.assertIn('--detached', r1.stderr)
+        self.assertEqual((r2.returncode, r3.returncode), (0, 0))
+        self.assertEqual(r2.stdout, r3.stdout)
+        self.assertIn('already registered', r3.stderr)
+        self.assertEqual(stale, [])
+        self.assertEqual(lanes(env, 'end', '--pid', orphan).returncode, 0)
+        self.assertEqual(json.loads(lanes(env, 'list', '--json').stdout), [])
+        r4 = lanes(env, 'add', '--lane', 'x', '--pid', orphan, '--cap', 1000, '--detached')    # reopened after end
+        self.assertEqual((r4.returncode, r4.stdout), (0, r2.stdout))
+        self.assertEqual([e['state'] for e in json.loads(lanes(env, 'list', '--json').stdout)], ['running'])
+        self.assertEqual(lanes(env, 'end', '--id', r4.stdout.strip()).returncode, 0)
+        os.kill(orphan, signal.SIGKILL)
+        for args in (['reap'], ['add', '--lane', 'bad lane', '--pid', orphan, '--cap', 1],
+                     ['add', '--lane', 'x', '--pid', orphan, '--cap', 'nan'], ['reap', '--stale', '--grace', 'inf'],
+                     ['list', '--heartbeat-min', 'nan']):
+            self.assertEqual(tool(env, LANEREG, *args).returncode, 2, args)
+
+    def test_seen_updates_merge_and_prune(self):
+        d, env = home('seen')
+        self.addCleanup(setattr, pt, 'SEEN', pt.SEEN)
+        pt.SEEN = os.path.join(d, 'lanes-seen')          # never the real lanes-seen/
+        a, b = subprocess.Popen(['/bin/sleep', '30']), subprocess.Popen(['/bin/sleep', '30'])
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in (a, b)])
+        time.sleep(0.2)
+        procs = pt.snapshot()
+        la, lb = procs[a.pid].lstart, procs[b.pid].lstart
+        pt.seen_update('x', {a.pid: la}, procs, time.time())          # one writer records a
+        pt.seen_update('x', {b.pid: lb}, procs, time.time())          # another records b: a is kept
+        self.assertEqual(pt.seen_load('x'), {a.pid: la, b.pid: lb})
+        pt.seen_update('x', {99999999: 'Sun Nov 1 00:00:00 2026'}, None, time.time())   # procs None: no pruning
+        self.assertIn(99999999, pt.seen_load('x'))
+        pt.seen_update('x', {}, procs, time.time())       # the long-gone identity is dropped, the live ones stay
+        self.assertEqual(pt.seen_load('x'), {a.pid: la, b.pid: lb})
+        pt.seen_drop('x')
+        self.assertEqual(os.listdir(pt.SEEN), [])
+
+    def test_kill_tree_never_signals_protected(self):
+        dummy = subprocess.Popen(DUMMY_PROTECTED)
+        self.addCleanup(lambda: (dummy.kill(), dummy.wait()))
+        time.sleep(0.3)
+        ls = pt.snapshot([dummy.pid])[dummy.pid].lstart
+        survivors, refused, verified = pt.kill_tree(lambda procs: ({dummy.pid: ls}, set()), 1)
+        self.assertEqual((survivors, refused, verified), ({}, {dummy.pid: ls}, True))
+        self.assertIsNone(dummy.poll())
+
+    def test_protected_set(self):
+        procs = pt.snapshot()
+        prot = pt.protected(procs)
+        self.assertTrue({0, 1, os.getpid(), os.getppid()} <= prot)
+        agents = [p.pid for p in procs.values() if os.path.basename(p.command.split(None, 1)[0] if p.command else '')
+                  in pt.AGENT_NAMES]
+        others = [p.pid for p in procs.values() if p.uid != os.getuid()]
+        self.assertTrue(set(agents) <= prot)          # any agent running on this machine now
+        self.assertTrue(set(others) <= prot)
+
+    def test_protection_rules(self):
+        def prot(command):
+            return pt.is_protected_proc(pt.Proc(100, 1, 100, os.getuid(), 0, 'S', '', command))
+        home = os.path.expanduser('~')
+        yes = ['/sbin/launchd', '/usr/sbin/sshd -D', 'sshd: someone@ttys001', '/usr/libexec/logd',
+               '/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder', '/opt/x/bin/mosh-server new',
+               '/Applications/Example.app/Contents/MacOS/Example', home + '/Applications/Example.app/Contents/MacOS/E',
+               'claude', '/opt/x/bin/claude --resume', 'codex exec x', 'node /opt/homebrew/bin/gemini -p hi',
+               '/usr/bin/python3 /tmp/x/bin/aider', '/opt/x/Python.app/Contents/MacOS/Python /tmp/y/bin/claude',
+               'cursor-agent', 'opencode run', '/bin/sleep 9 ' + MARKER]
+        no = ['/usr/local/bin/cadical -q case.cnf', 'kissat case.cnf', '/usr/bin/python3 -I solve.py claude',
+              '/bin/sh -c "codex exec x"', 'node server.js', '/opt/x/bin/claude-helper', '/bin/sleep 300',
+              '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang -O2 a.c',
+              '/usr/bin/grep claude notes.txt', '/bin/echo codex', '']
+        self.assertEqual([c for c in yes if not prot(c)], [])
+        self.assertEqual([c for c in no if prot(c)], [])
+
+
+class TestSetup(unittest.TestCase):
+    def test_version(self):
+        for path, name in ((SATQ, 'satq'), (LANEREG, 'lanereg')):
+            r = tool(dict(os.environ), path, '--version')
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, '%s %s' % (name, pt.__version__)))
+
+    def test_bad_settings_are_usage_errors(self):
+        d, env = home('settings')
+        cases = [(SATQ, dict(env, SATQ_PROTECT='(unclosed'), ['status']),
+                 (LANEREG, dict(env, SATQ_PROTECT='(unclosed'), ['list']),
+                 (SATQ, dict(env, SATQ_SLOTS='six'), ['status']),
+                 (SATQ, dict(env, SATQ_RESERVE_GB='lots'), ['run', '--admit-timeout', 1, '--lane', 'x', '--mem-gb', 0,
+                                                            '--cap', 5, '--', '/usr/bin/true']),
+                 (SATQ, dict(env, SATQ_SLOTS='0'), ['run', '--admit-timeout', 1, '--lane', 'x', '--mem-gb', 0,
+                                                    '--cap', 5, '--', '/usr/bin/true'])]
+        for path, e, args in cases:
+            r = tool(e, path, *args)
+            self.assertEqual(r.returncode, 2, (args, r.stderr))
+        self.assertEqual(tsv(d), [])
+
+    def test_default_slots_and_state_folder(self):
+        d, env = home('defaults')
+        st = json.loads(tool(dict(env, SATQ_SLOTS='3'), SATQ, 'status', '--json').stdout)
+        self.assertEqual(len(st['slots']), 3)
+        n = len(json.loads(tool(env, SATQ, 'status', '--json').stdout)['slots'])
+        print('    default slots on this machine: %d' % n, file=sys.stderr)
+        self.assertGreaterEqual(n, 1)
+        # without SATQ_HOME and SATQ_LOCKS: $XDG_STATE_HOME/satq, created private, with the locks inside it
+        xdg = os.path.join(d, 'xdg')
+        e = dict(env, XDG_STATE_HOME=xdg)
+        e.pop('SATQ_HOME')
+        e.pop('SATQ_LOCKS')
+        r = tool(e, SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 30, '--lane', 't-xdg', '--mem-gb', 0,
+                 '--cap', 5, '--', '/usr/bin/true')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        state = os.path.join(xdg, 'satq')
+        self.assertEqual(os.stat(state).st_mode & 0o777, 0o700)
+        self.assertTrue(os.path.isfile(os.path.join(state, 'satq.tsv')))
+        self.assertTrue(os.path.exists(os.path.join(state, 'locks', 'satq-slot0')))
+        self.assertEqual([r['lane'] for r in tsv(state)], ['t-xdg'])
+
+
+if __name__ == '__main__':
+    print('test homes under %s' % OUT, file=sys.stderr)
+    unittest.main()

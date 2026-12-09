@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""lanereg: a registry of long-running jobs, each under a lane (a label for a line of work), so stale ones can be
+found, and stopped, after the agent that started them has gone away (macOS).
+
+  lanereg add --lane L --pid P --cap S [--heartbeat FILE] [--detached] [--note TEXT]
+  lanereg list [--all] [--lane L] [--heartbeat-min N] [--json]
+  lanereg reap --stale [--kill] [--lane L] [--heartbeat-min N] [--grace S] [--json]
+  lanereg end (--pid P | --id ID) [--note TEXT]
+
+add      registers a running process: its lane, a cap in seconds (0 = none) and optionally a heartbeat file the job
+         touches while it is alive (solve_until does, given LANE_HEARTBEAT). satq run registers its jobs itself.
+         Refused: processes of other users; agent, system and service processes; this command's own ancestors and
+         the leader of its process group (their trees hold the caller's other work); and processes whose parent
+         has already exited (ppid 1) unless --detached says the job is meant to run on its own.
+list     registered jobs that are still running (--all: also those that have exited or ended).
+reap     --stale lists running jobs that are past 2x their cap, whose heartbeat file is older than --heartbeat-min
+         minutes (default 30; an older file counts from registration), or with processes whose parent died (ppid 1;
+         for --detached jobs, the job's own process may have ppid 1). --kill stops each such job's whole tree:
+         SIGTERM, --grace seconds (default 30), SIGKILL; a job is marked ended only once none of its processes is
+         left. A job whose tree holds this command's own ancestors is never stopped. Use --lane to limit it.
+end      marks a job as no longer tracked (satq does this when its job ends).
+
+A job's tree: the registered process (same pid and start time); if it was a process-group leader when registered
+(every satq job is), the members of its group while the leader still exists; every process recorded for the job
+earlier (lanes-seen/<id>.json, written by satq's samples and by add/list/reap) that is still the same process; and
+the descendants of all of these. A group whose leader is gone is never adopted by its number alone, since the number
+may by then belong to someone else; its members are found only through the recorded identities.
+Never signalled whatever the registry says: pid 0/1, this process and its ancestors, other users' processes, and
+agent, remote-access, desktop and system processes and anything SATQ_PROTECT matches (see proctree.py). Signals are
+checked against a ps snapshot taken just before them: best effort (see proctree.py).
+Registry: lanes.tsv in $SATQ_HOME (default $XDG_STATE_HOME/satq, else ~/.local/state/satq; append-only rows: add /
+end), the same folder satq uses, with the processes recorded for each job in lanes-seen/.
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import proctree as pt  # noqa: E402
+
+
+def say(msg):
+    sys.stderr.write('lanereg: %s\n' % msg)
+    sys.stderr.flush()
+
+
+def fail(msg, code=2):
+    say(msg)
+    return code
+
+
+def cmd_add(a):
+    if not pt.LANE_RE.match(a.lane):
+        return fail('--lane must be 1-80 characters from A-Z a-z 0-9 . _ : @ / + - (got %r)' % a.lane)
+    if not math.isfinite(a.cap) or a.cap < 0:
+        return fail('--cap must be a finite number >= 0 (0 = no cap)')
+    procs = pt.snapshot()
+    p = procs.get(a.pid)
+    if p is None or p.zombie:
+        return fail('pid %d is not running' % a.pid, 1)
+    if p.uid != os.getuid():
+        return fail('pid %d belongs to another user' % a.pid, 1)
+    if a.pid <= 1 or pt.is_protected_proc(p):
+        return fail('pid %d is an agent, system or service process; refusing to register it: %s'
+                    % (a.pid, p.command[:120]), 1)
+    if a.pid in pt.ancestors(procs, os.getpid()) or a.pid == os.getpgrp():
+        return fail('pid %d is an ancestor of this command or the leader of its process group; its tree holds the '
+                    'caller\'s other work, so it cannot be a lane. Register the job itself (e.g. $! right after '
+                    'starting it), or start it with satq run.' % a.pid, 1)
+    if p.ppid == 1 and not a.detached:
+        return fail('pid %d has no parent any more (ppid 1), so it would be reaped at once as an orphan. Register '
+                    'jobs right after starting them, or pass --detached if this one is meant to run on its own.'
+                    % a.pid, 1)
+    for e in pt.registry_entries():
+        if e['pid'] == a.pid and e['lstart'] == p.lstart:
+            print(e['id'])
+            say('already registered (lane %s)' % e['lane'])
+            return 0
+    hb = os.path.abspath(a.heartbeat) if a.heartbeat else ''
+    row = pt.registry_add(a.lane, a.pid, a.cap, heartbeat=hb, detached=a.detached, source='manual',
+                          supervisor=os.getppid(), note=a.note, procs=procs)
+    print(row['id'])
+    if not row['leader']:
+        say('note: pid %d is not a process-group leader: it is followed through its own children (and those of '
+            'any process seen in its tree), not by group. Jobs started with satq run are always group leaders.'
+            % a.pid)
+    return 0
+
+
+def table(rows):
+    print('%-18s %-16s %7s %-8s %9s %9s %9s %5s %8s  %s' % ('id', 'lane', 'pid', 'state', 'age', 'cap', 'hb_age',
+                                                           'procs', 'rss_mb', 'stale reasons | cmd'))
+    for e, st in rows:
+        print('%-18s %-16s %7d %-8s %9s %9s %9s %5d %8.1f  %s' % (
+            e['id'], e['lane'][:16], e['pid'], st['state'], pt.dur(st['age_s']),
+            pt.dur(e['cap_s']) if e['cap_s'] else '-', pt.dur(st['hb_age_s']), st['procs'], st['rss_mb'],
+            '; '.join(st['reasons']) or e['cmd'][:70]))
+
+
+def statuses(a, include_ended):
+    """Registry entries with their state, observed in one snapshot: ([(entry, status)], procs). Only the entries of
+    --lane if it is given; ended ones too if include_ended."""
+    procs = pt.snapshot()
+    now = time.time()
+    out = []
+    for e in pt.registry_entries(include_ended=include_ended):
+        if a.lane and e['lane'] != a.lane:
+            continue
+        if e['ended']:
+            tree, _ = pt.entry_tree(procs, e, {})
+        else:
+            tree, _ = pt.observe(procs, e, now)
+        st = pt.entry_status(procs, e, now, a.heartbeat_min, tree)
+        if e['ended']:
+            st['state'] = 'ended' if st['state'] == 'exited' else 'ended*'     # *: processes still alive
+            st['reasons'] = []
+            st['end'] = e['ended'].get('note', '')
+        out.append((e, st))
+    return out, procs
+
+
+def as_json(rows):
+    res = []
+    for e, st in rows:
+        d = dict(e)
+        d.update(st)
+        res.append(d)
+    return json.dumps(res, indent=1, default=str)
+
+
+def cmd_list(a):
+    rows, _ = statuses(a, a.all)
+    if not a.all:
+        rows = [(e, st) for e, st in rows if st['state'] == 'running']
+    if a.json:
+        print(as_json(rows))
+    else:
+        table(rows)
+    return 0
+
+
+def cmd_reap(a):
+    if not a.stale:
+        return fail('reap needs --stale (lists stale jobs; add --kill to stop them)')
+    rows, procs = statuses(a, False)
+    stale = [(e, st) for e, st in rows if st['reasons']]
+    mine = pt.ancestors(procs, os.getpid())
+    if a.kill:
+        for e, st in stale:
+            tree, _ = pt.entry_tree(procs, e, pt.seen_load(e['id']))
+            inside = sorted(set(tree) & mine)
+            if inside:
+                st['refused'] = 'this lanereg runs inside it (ancestors %s): not stopped' % ' '.join(map(str, inside))
+    if not a.json:
+        if not stale:
+            print('no stale jobs%s' % (' in lane %s' % a.lane if a.lane else ''))
+        else:
+            table(stale)
+    victims = [(e, st) for e, st in stale if 'refused' not in st]
+    for e, st in stale:
+        if 'refused' in st:
+            say('%s (lane %s): %s' % (e['id'], e['lane'], st['refused']))
+    if not (a.kill and victims):
+        if a.json:
+            print(as_json(stale))
+        return 0
+
+    def collect(procs):
+        t, g = {}, set()
+        for e, _ in victims:
+            # observe() also records each poll's finds in the entry's seen file, so processes that appear during
+            # the grace period (and then lose their parent) still count as the entry's in the final check below
+            te, ge = pt.observe(procs, e, time.time())
+            if set(te) & pt.ancestors(procs, os.getpid()):
+                continue                # never stop a tree this command runs in
+            t.update(te)
+            g |= ge
+        return t, g
+
+    survivors, refused, verified = pt.kill_tree(collect, a.grace, say)
+    try:
+        after = pt.snapshot()
+    except pt.SnapshotError:
+        after = None
+    lefts = {}
+    for e, _ in victims:
+        lefts[e['id']] = None if after is None else pt.observe(after, e, time.time())[0]
+    # anything kill_tree saw alive at the end must belong to some entry's remaining tree; if not, no entry can be
+    # shown to be finished, so none is ended
+    owned = set()
+    for v in lefts.values():
+        owned |= set(v or {})
+    stray = sorted((set(survivors) | set(refused)) - owned)
+    if stray or not verified:
+        say('processes left that cannot be put down to one job (%s): all of these jobs stay registered'
+            % (' '.join(map(str, stray)) if stray else 'ps failed during the cleanup'))
+    left_any = False
+    for e, st in victims:
+        left = lefts[e['id']]
+        if left == {} and not stray and verified:
+            pt.registry_end(e['id'], 'reaped by lanereg (%s)' % '; '.join(st['reasons']))
+            st['killed'] = True
+        else:
+            left_any = True
+            st['killed'] = False
+            why = ('still alive: %s' % ' '.join(map(str, sorted(left))) if left else
+                   'could not list processes' if (left is None or not verified) else
+                   'unattributed survivors: %s' % ' '.join(map(str, stray)))
+            st['left'] = why
+            say('%s (lane %s) is not shown to be stopped (%s); it stays registered' % (e['id'], e['lane'], why))
+    if a.json:
+        print(as_json(stale))
+    else:
+        done = sum(1 for _, st in victims if st.get('killed'))
+        print('stopped %d stale job(s)%s%s' % (done, '; protected, not signalled: %s'
+                                                % ' '.join(map(str, sorted(refused))) if refused else '',
+                                                '; some processes are left (see above)' if left_any else ''))
+    return 1 if (left_any or not verified) else 0
+
+
+def cmd_end(a):
+    es = [e for e in pt.registry_entries() if (a.id and e['id'] == a.id) or (a.pid and e['pid'] == a.pid)]
+    if not es:
+        return fail('no open entry for %s' % (a.id or 'pid %s' % a.pid), 1)
+    for e in es:
+        pt.registry_end(e['id'], a.note or 'ended with lanereg end')
+        print(e['id'])
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='lanereg', description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--version', action='version', version='lanereg %s' % pt.__version__)
+    sub = ap.add_subparsers(dest='verb')
+    ad = sub.add_parser('add', help='register a running process')
+    ad.add_argument('--lane', required=True)
+    ad.add_argument('--pid', type=int, required=True)
+    ad.add_argument('--cap', type=float, required=True, help='seconds; stale after 2x this (0 = no cap)')
+    ad.add_argument('--heartbeat', default='', help='file the job touches while alive')
+    ad.add_argument('--detached', action='store_true', help='the job is meant to outlive its parent (ppid 1 is fine)')
+    ad.add_argument('--note', default='')
+    for name in ('list', 'reap'):
+        s = sub.add_parser(name)
+        s.add_argument('--lane', default='')
+        s.add_argument('--heartbeat-min', type=float, default=30.0,
+                       help='a heartbeat file older than this many minutes is stale (default 30)')
+        s.add_argument('--json', action='store_true')
+        if name == 'list':
+            s.add_argument('--all', action='store_true', help='include jobs that have exited or ended')
+        else:
+            s.add_argument('--stale', action='store_true', help='list stale jobs')
+            s.add_argument('--kill', action='store_true', help='stop them (SIGTERM, grace, SIGKILL)')
+            s.add_argument('--grace', type=float, default=30.0, help='seconds between SIGTERM and SIGKILL')
+    en = sub.add_parser('end', help='mark a job as no longer tracked')
+    en.add_argument('--pid', type=int, default=0)
+    en.add_argument('--id', default='')
+    en.add_argument('--note', default='')
+    a = ap.parse_args(argv)
+    err = pt.setup_error('lanereg')
+    if err:
+        return fail(err)
+    if a.verb in ('list', 'reap'):
+        if not math.isfinite(a.heartbeat_min) or a.heartbeat_min <= 0:
+            return fail('--heartbeat-min must be a finite number > 0')
+        if a.verb == 'reap' and (not math.isfinite(a.grace) or a.grace < 0):
+            return fail('--grace must be a finite number >= 0')
+    if a.verb in ('add', 'list', 'reap', 'end'):
+        try:
+            pt.ensure_home()            # list and reap record the processes they see in lanes-seen/
+        except OSError as e:
+            return fail('cannot create the state folder %s: %s' % (pt.HOME, e), 1)
+    try:
+        if a.verb == 'add':
+            return cmd_add(a)
+        if a.verb == 'list':
+            return cmd_list(a)
+        if a.verb == 'reap':
+            return cmd_reap(a)
+        if a.verb == 'end':
+            if not (a.pid or a.id):
+                return fail('end needs --pid or --id')
+            return cmd_end(a)
+    except pt.SnapshotError as e:
+        return fail('cannot list processes: %s' % e, 1)
+    ap.print_help()
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

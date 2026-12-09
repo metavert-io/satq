@@ -1,0 +1,34 @@
+cff-version: 1.2.0
+message: "If you use satq in your work, please cite it as below."
+type: software
+title: "satq: a machine-wide job queue for solver runs on macOS"
+version: 1.0.0
+date-released: 2026-12-09
+# TODO(release-day): once Zenodo has minted the DOI for this release, add it here as "doi: 10.5281/zenodo.NNNNNNNN"
+# (a placeholder, not a real DOI).
+license: MIT
+repository-code: "https://github.com/metavert-io/satq"
+authors:
+  - family-names: Radoff
+    given-names: Jon
+    affiliation: "Metavert LLC"
+abstract: >-
+  satq runs solver jobs on a Mac shared by several AI coding agents or people: at most N jobs at once
+  machine-wide (flock'd slots that the job itself inherits), a memory gate before each job starts (free memory
+  minus what admitted jobs may still grow into), and a hard wall-clock cap that stops the job's whole process
+  tree, including processes that moved to a new session, while never signalling the caller, other users,
+  system, desktop or remote-access processes, or AI coding agents. Every job is logged and registered;
+  lanereg lists and stops jobs whose agent has gone (past twice their cap, a quiet heartbeat file, or a dead
+  parent), and solve_until gives PySAT solvers that cannot be interrupted, such as CaDiCaL, a wall-clock
+  limit through conflict-budget chunks. Python standard library only; macOS.
+keywords:
+  - job queue
+  - SAT solver
+  - PySAT
+  - CaDiCaL
+  - process tree
+  - resource limits
+  - macOS
+  - AI agents
+  - concurrency
+  - scheduling
