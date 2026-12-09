@@ -395,10 +395,17 @@ class TestSatq(unittest.TestCase):
 
     def test_spawn_error_usage_and_refusals(self):
         d, env = home('errors')
-        r = tool(env, SATQ, *RUN, '--lane', 't-err', '--mem-gb', 0, '--cap', 5, '--nice', 0, '--',
-                 os.path.join(d, 'no-such-program'))
-        self.assertEqual(r.returncode, 127)
-        self.assertEqual(tsv(d)[-1]['status'], 'spawn-error')
+        # a command that cannot be started is a spawn error at any niceness: --nice 0, the default (15) and one above
+        # satq's own (this process's, unless that is 20), which satq gives the job's process just before exec
+        cur = os.getpriority(os.PRIO_PROCESS, 0)
+        nices = [['--nice', 0], [], ['--nice', min(20, max(0, cur) + 1)]]
+        progs = [os.path.join(d, 'no-such-program'), write(d, 'not-executable', '#!/bin/sh\nexit 0\n')]
+        print('    spawn errors with satq at niceness %d: --nice 0, 15 and %d' % (cur, nices[-1][1]), file=sys.stderr)
+        for nice in nices:
+            for prog in progs:
+                r = tool(env, SATQ, *RUN, '--lane', 't-err', '--mem-gb', 0, '--cap', 5, *nice, '--', prog)
+                self.assertEqual((r.returncode, tsv(d)[-1]['status']), (127, 'spawn-error'), (nice, prog, r.stderr))
+                self.assertIn('satq: could not start %s' % prog, r.stderr)
         bad = [['--lane', 'bad lane'], ['--cap', 0], ['--cap', 'nan'], ['--cap', 'inf'], ['--grace', 'inf'],
                ['--mem-gb', 'nan'], ['--admit-timeout', 'inf']]
         for extra in bad:
@@ -414,7 +421,7 @@ class TestSatq(unittest.TestCase):
             r = tool(env, SATQ, *RUN, '--lane', 'x', '--mem-gb', 0, '--cap', 5, '--', *cmd)
             self.assertEqual(r.returncode, 2, (cmd, r.stderr))
             self.assertIn('refusing', r.stderr)
-        self.assertEqual(len(tsv(d)), 1)            # only the spawn error above was logged
+        self.assertEqual(len(tsv(d)), len(nices) * len(progs))      # only the spawn errors above were logged
 
     def test_admit_timeout_zero_takes_a_free_slot(self):
         d, env = home('zero')
