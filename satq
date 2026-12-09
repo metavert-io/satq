@@ -416,7 +416,11 @@ def cmd_run(a):
         delta = max(0, a.nice - os.getpriority(os.PRIO_PROCESS, 0))
 
         def renice():       # in the job's process before exec, as nice -n delta would (os.nice stops at 19)
-            os.setpriority(os.PRIO_PROCESS, 0, os.getpriority(os.PRIO_PROCESS, 0) + delta)
+            try:
+                os.setpriority(os.PRIO_PROCESS, 0, os.getpriority(os.PRIO_PROCESS, 0) + delta)
+            except OSError as e:    # as nice(1) does, warn and run the job all the same (a sandbox may deny it)
+                say("warning: could not set the job's niceness to %d (%s); it runs at satq's own niceness, %d"
+                    % (a.nice, e, a.nice - delta))
         hold_signals()      # a signal during the spawn is only recorded; it is acted on once the job is tracked
         started.update(t=time.time(), m=time.monotonic())
         try:
@@ -424,7 +428,7 @@ def cmd_run(a):
             # that would exit 126 or 127 like a job. preexec_fn is safe: satq has no threads
             child = subprocess.Popen(cmd, start_new_session=True, pass_fds=(slot_f.fileno(),), env=env,
                                      preexec_fn=renice if delta else None)
-        except (OSError, subprocess.SubprocessError) as e:      # SubprocessError: renice() failed
+        except (OSError, subprocess.SubprocessError) as e:      # SubprocessError: preexec_fn raised (not an OSError)
             say('could not start %s: %s' % (cmd[0], e))
             return finish('spawn-error', 127)
     except Abort as e:

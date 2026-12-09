@@ -94,8 +94,8 @@ def poll(fn, timeout, every=0.2):
         time.sleep(every)
 
 
-def tool(env, path, *args, timeout=180):
-    return subprocess.run([PY, '-I', path] + [str(x) for x in args], env=env, stdout=subprocess.PIPE,
+def tool(env, path, *args, timeout=180, wrap=()):
+    return subprocess.run(list(wrap) + [PY, '-I', path] + [str(x) for x in args], env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
 
 
@@ -422,6 +422,33 @@ class TestSatq(unittest.TestCase):
             self.assertEqual(r.returncode, 2, (cmd, r.stderr))
             self.assertIn('refusing', r.stderr)
         self.assertEqual(len(tsv(d)), len(nices) * len(progs))      # only the spawn errors above were logged
+
+    def test_job_runs_where_its_niceness_cannot_be_set(self):
+        # as with nice(1): where setpriority is denied, as in a sandbox without system-sched (agents may run commands
+        # in one), satq warns and the job runs at satq's own niceness; a command that cannot start is still a spawn
+        # error. The sandbox also denies the setuid /bin/ps, so satq warns that it cannot list processes as well
+        sandbox = ['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny system-sched)']
+        cur = os.getpriority(os.PRIO_PROCESS, 0)
+        try:
+            probe = subprocess.run(sandbox + [PY, '-I', '-c', 'import os; os.setpriority(os.PRIO_PROCESS, 0, 20)'],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True).stderr
+        except OSError as e:
+            probe = str(e)
+        if cur >= 20 or 'PermissionError' not in probe:
+            self.skipTest('needs a niceness below 20 and a sandbox that denies setpriority (niceness %d; %s)'
+                          % (cur, one_line(probe)[-150:]))
+        d, env = home('sandbox')
+        prog = os.path.join(d, 'no-such-program')
+        r = tool(env, SATQ, *RUN, '--lane', 't-sandbox', '--mem-gb', 0, '--cap', 30, '--grace', 0, '--nice', 20, '--',
+                 PY, '-I', '-c', 'import os; print(os.getpriority(os.PRIO_PROCESS, 0))', wrap=sandbox)
+        print('    setpriority denied, satq at niceness %d, --nice 20: rc %d, the job ran at niceness %s' % (
+            cur, r.returncode, r.stdout.strip() or '-'), file=sys.stderr)
+        self.assertEqual((r.returncode, tsv(d)[-1]['status'], r.stdout.strip()), (0, 'ok', str(cur)), r.stderr)
+        self.assertIn("satq: warning: could not set the job's niceness to 20", r.stderr)
+        r = tool(env, SATQ, *RUN, '--lane', 't-sandbox', '--mem-gb', 0, '--cap', 30, '--nice', 20, '--', prog,
+                 wrap=sandbox)
+        self.assertEqual((r.returncode, tsv(d)[-1]['status']), (127, 'spawn-error'), r.stderr)
+        self.assertIn('satq: could not start %s' % prog, r.stderr)
 
     def test_admit_timeout_zero_takes_a_free_slot(self):
         d, env = home('zero')
