@@ -103,6 +103,31 @@ open(ready, 'w').close()
 time.sleep(120)
 '''
 
+# stands in for a waiting satq: it holds a ticket, satq-wait-<pid> in the lock folder, saying what it waits for. SPEC
+# (JSON) gives mem_gb, reserve_gb, slots and aging_s, and two times: waited, the seconds it has waited (on the uptime
+# clock, which never steps), and step, how far the wall clock has stepped since it came (its UTC since is off by that
+# much). It touches its ticket every second; FROZEN: it sets the ticket's time an hour ahead once and never touches it
+# again (a satq stopped just after the clock stepped back). usage: TICKET LOCKS SPEC READY [FROZEN]
+TICKET = r'''
+import fcntl, json, os, sys, time
+locks, spec, ready = sys.argv[1:4]
+frozen = len(sys.argv) > 4
+w = json.loads(spec)
+waited, step = w.pop('waited'), w.pop('step', 0)
+w.update(satq_pid=os.getpid(), lane='t-ticket', since_up=time.clock_gettime(time.CLOCK_UPTIME_RAW) - waited,
+         since=time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(time.time() - waited - step)))
+f = open(os.path.join(locks, 'satq-wait-%d' % os.getpid()), 'a+')
+fcntl.flock(f, fcntl.LOCK_EX)
+f.seek(0); f.truncate(); f.write(json.dumps(w)); f.flush()
+if frozen:
+    os.utime(f.fileno(), (time.time() + 3600,) * 2)
+open(ready, 'w').close()
+for _ in range(120):
+    if not frozen:
+        os.utime(f.fileno())
+    time.sleep(1)
+'''
+
 # stands in for a satq admitted while satq status waits for the admission lock: it takes a slot and records an
 # admitted job that has started, itself (the leader of its own process group). usage: ADMITTED SLOT_FILE READY_FILE
 ADMITTED = r'''
@@ -548,6 +573,15 @@ class TestSatq(unittest.TestCase):
             self.assertNotIn(old.pid, [w['satq_pid'] for w in s['waiting']])
         self.assertRegex(text, r'slot 0  busy  lane t-old .* waiting for memory')
 
+    def ticket(self, d, frozen=False, **spec):
+        """A stand-in for a waiting satq (TICKET), stopped at the end of the test."""
+        ready = os.path.join(d, 'ticket.ready')
+        p = subprocess.Popen([PY, '-I', '-c', TICKET, os.path.join(d, 'locks'), json.dumps(spec), ready]
+                             + (['frozen'] if frozen else []))
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        wait_file(ready)
+        return p
+
     def test_a_check_that_ends_past_the_timeout_says_so(self):
         # a check that finds a slot and memory but ends after --admit-timeout does not admit the job (exit 75), and satq
         # says so, not what an earlier check lacked: vm_stat reports 1 GB, then (after the first check) takes 3 s to
@@ -607,6 +641,25 @@ class TestSatq(unittest.TestCase):
         self.assertTrue(s0['busy'])
         self.assertEqual((s0['satq_pid'], s0['satq_alive'], s0['job_alive']), (new.pid, True, True))
         self.assertGreater(s0['rss_gb'], 0)
+
+    def test_aging_survives_wall_clock_steps(self):
+        # how long a job has waited, and which of two jobs came first, are measured on the uptime clock, which never
+        # steps, not on UTC times. W (a stand-in, 9 GB, --slots 1, SATQ_AGING_S 600) and a newer job N (1 GB) that would
+        # take W's only slot: N holds back exactly when W has really waited 600 s and still checks in
+        cases = [('the clock stepped an hour ahead since W came; W has waited 1 s', dict(waited=1, step=3600), False, 0),
+                 ('the clock stepped an hour back since W came; W has waited 700 s', dict(waited=700, step=-3600),
+                  False, 75),
+                 ('W was stopped just after the clock stepped back an hour', dict(waited=700), True, 0)]
+        for i, (what, spec, frozen, want) in enumerate(cases):
+            d, env = home('clock-step-%d' % i)
+            env['SATQ_VM_STAT'] = fake_vm_stat(d, 10)
+            self.ticket(d, frozen=frozen, mem_gb=9, reserve_gb=0, slots=1, aging_s=600, **spec)
+            r = tool(env, SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 3, '--slots', 1, '--lane', 't-step',
+                     '--mem-gb', 1, '--cap', 10, '--', '/usr/bin/true')
+            print('    %s: N rc %d' % (what, r.returncode), file=sys.stderr)
+            self.assertEqual(r.returncode, want, (what, r.stderr))
+            if want:
+                self.assertIn('goes first', r.stderr)
 
     def test_sigterm_to_satq_stops_the_job(self):
         d, env = home('abort')

@@ -104,9 +104,14 @@ GB = 1024.0 ** 3
 POLL_S = 2.0            # a waiting satq looks for a free slot this often
 AGING_S = 600.0         # default SATQ_AGING_S: a job that has waited this long goes first
 CHECKIN_S = 60.0        # a waiting satq that has not checked for this long does not go first (it may be stopped)
+CHECKIN_AHEAD_S = 5.0   # nor one whose ticket was touched further ahead than this (before the clock stepped back)
 STATUS_LOCK_S = 2.0     # satq status waits this long for the admission lock (an admission holds it for a moment),
                         # then reads without it
 VM_STAT = os.environ.get('SATQ_VM_STAT') or '/usr/bin/vm_stat'      # for tests only: one that reports fixed memory
+# How long a job has waited, and which of two jobs came first, are measured on this clock, not in UTC: it never steps
+# (an NTP correction or a changed date moves UTC, not it), and it reads the same in every process. On macOS it is
+# CLOCK_UPTIME_RAW, the clock of time.monotonic(), which stops while the Mac sleeps.
+UPTIME_CLOCK = getattr(time, 'CLOCK_UPTIME_RAW', time.CLOCK_MONOTONIC)
 
 
 def say(msg):
@@ -140,6 +145,11 @@ def hold_signals():
 
 def remaining(deadline):
     return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def uptime():
+    """Seconds on UPTIME_CLOCK: comparable across satq processes, and never stepped."""
+    return time.clock_gettime(UPTIME_CLOCK)
 
 
 # ---- memory ------------------------------------------------------------------------------------------------------
@@ -326,36 +336,52 @@ def tickets():
     return out
 
 
-def goes_first(w, now):
+def came(w, now_up, now):
+    """When a waiting job came, on the uptime clock: its ticket's since_up; for a ticket without one (an earlier build
+    of 1.1), its UTC since, converted at the current offset between the two clocks."""
+    if w.get('since_up') is not None:
+        return float(w['since_up'])
+    return now_up - (now - pt.utc_epoch(w['since']))
+
+
+def checked_in(t, now):
+    """A satq that last touched its ticket at t (the ticket's mtime, UTC) is still checking: it did so within the last
+    CHECKIN_S seconds, and not ahead of now (a ticket touched before the clock stepped back, and not since, is ahead)."""
+    return -CHECKIN_AHEAD_S <= now - t <= CHECKIN_S
+
+
+def goes_first(w, now_up, now):
     """(since, satq pid, GB needed, slots, ticket) for a waiting job that goes first now: it has waited longer than its
-    SATQ_AGING_S, and its satq has checked within the last CHECKIN_S seconds. None otherwise."""
+    SATQ_AGING_S, measured on the uptime clock (since is on that clock), and its satq is still checking (checked_in).
+    None otherwise."""
     try:
-        since = pt.utc_epoch(w['since'])
-        if now - since < float(w['aging_s']) or now - w['checkin'] > CHECKIN_S:
+        since = came(w, now_up, now)
+        if now_up - since < float(w['aging_s']) or not checked_in(w['checkin'], now):
             return None
         return since, int(w['satq_pid']), float(w['mem_gb']) + float(w['reserve_gb']), int(w['slots']), w
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
 
 
-def admit(a, info, state, deadline):
+def admit(a, info, state, deadline, since_up):
     """Wait, holding no slot, until a slot is free and memory allows the job; then take the slot and record the
     admission in its file, in one hold of the admission lock. Returns ((k, slot file), 'ok'), or (None, why) once the
     deadline has passed, why being what the last try lacked: 'slot', 'memory' or 'first' (a job that has waited
     longer goes first), or 'late' (it found a slot and memory, but its checks ended after the deadline). The first
-    try is always made; none is made after the deadline."""
-    me = {'satq_pid': os.getpid(), 'lane': a.lane, 'since': state['since'], 'mem_gb': a.mem_gb,
+    try is always made; none is made after the deadline. since_up: when the job came, on the uptime clock."""
+    me = {'satq_pid': os.getpid(), 'lane': a.lane, 'since': state['since'], 'since_up': since_up, 'mem_gb': a.mem_gb,
           'reserve_gb': a.reserve_gb, 'slots': a.slots, 'aging_s': a.aging_s}
-    mine = (pt.utc_epoch(me['since']), me['satq_pid'])
+    mine = (since_up, me['satq_pid'])
     need = a.mem_gb + a.reserve_gb
     # next_mem: no memory check before then (monotonic); first: at the last try this job went first, so it checks
     # at every poll rather than every --mem-recheck, to take its room as soon as it is there
     q = {'ticket': None, 'next_mem': 0.0, 'first': False}
     said = set()
 
-    def ahead(now):
+    def ahead(now_up, now):
         """Waiting jobs that came before this one and go first now, oldest first."""
-        return sorted((g for g in (goes_first(w, now) for w in tickets()) if g and g[:2] < mine), key=lambda g: g[:2])
+        return sorted((g for g in (goes_first(w, now_up, now) for w in tickets()) if g and g[:2] < mine),
+                      key=lambda g: g[:2])
 
     def attempt(first):
         """One try, under the admission lock: ('ok', (k, slot file)), or (why, detail) with the slot let go."""
@@ -364,9 +390,9 @@ def admit(a, info, state, deadline):
             return 'slot', None
         k, f = got
         try:
-            now = time.time()
-            aged = now - mine[0] >= a.aging_s
-            older = ahead(now) if aged else None        # otherwise read only if memory allows this job
+            now_up, now = uptime(), time.time()
+            aged = now_up - since_up >= a.aging_s
+            older = ahead(now_up, now) if aged else None    # otherwise read only if memory allows this job
             q['first'] = aged and not older
             q['next_mem'] = time.monotonic() + a.mem_recheck
             avail = vm_available_gb()
@@ -383,13 +409,13 @@ def admit(a, info, state, deadline):
             grow, held = promised(infos, procs)
             if avail - grow < need:
                 return 'memory', (avail, grow)
-            for _, _, need_w, slots_w, w in (ahead(now) if older is None else older):
+            for since_w, _, need_w, slots_w, w in (ahead(now_up, now) if older is None else older):
                 if avail + held < need_w:
                     continue        # it would not fit even once the running jobs have ended: holding back cannot help
                 if avail - grow - a.mem_gb < need_w:
-                    return 'first', (w, need_w, 'memory')
+                    return 'first', (w, need_w, 'memory', since_w)
                 if k < slots_w and not any(slot_state(m) is None for m in range(slots_w) if m != k):
-                    return 'first', (w, need_w, 'slot')
+                    return 'first', (w, need_w, 'slot', since_w)
                 break               # only the oldest of them goes first
             if not first and deadline is not None and time.monotonic() >= deadline:
                 return 'late', None     # the checks ran past the deadline: do not admit late
@@ -451,11 +477,10 @@ def admit(a, info, state, deadline):
                         % (a.mem_gb, a.reserve_gb, '?' if avail is None else '%.1f' % avail,
                            '?' if grow is None else '%.1f' % grow, a.mem_recheck))
                 else:
-                    w, need_w, _ = detail
+                    w, need_w, _, since_w = detail
                     say('waiting: satq %s (lane %s) has waited %s and goes first; jobs that came after it start only '
                         'if they leave it a free slot and %.1f GB' % (w.get('satq_pid'), w.get('lane'),
-                                                                      pt.dur(time.time() - pt.utc_epoch(w['since'])),
-                                                                      need_w))
+                                                                      pt.dur(uptime() - since_w), need_w))
             left = remaining(deadline)
             if left is not None and left <= 0:
                 return None, why
@@ -527,7 +552,7 @@ def cmd_run(a):
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, _on_signal)
     tidy_run_dir()
-    t_sub, m_sub = time.time(), time.monotonic()
+    t_sub, m_sub, u_sub = time.time(), time.monotonic(), uptime()
     deadline = None if a.admit_timeout is None else m_sub + a.admit_timeout
     try:
         cwd = os.getcwd()
@@ -560,7 +585,7 @@ def cmd_run(a):
     try:
         set_phase(state, 'waiting for a slot')
         info = {'satq_pid': os.getpid(), 'lane': a.lane, 'mem_gb': a.mem_gb, 'cap_s': a.cap, 'cmd': row['cmd'][:300]}
-        got, why = admit(a, info, state, deadline)
+        got, why = admit(a, info, state, deadline, u_sub)
         if got is None:
             if why == 'slot':
                 say('no slot free within --admit-timeout %gs' % a.admit_timeout)
