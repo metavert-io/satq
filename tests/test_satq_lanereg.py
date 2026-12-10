@@ -307,6 +307,15 @@ def ticket_of(d, pid):
     return p
 
 
+def lock_free(lk):
+    """Whether the lock of the open file lk is free; if it is, this process holds it now, until it lets go."""
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
 class TestSatq(unittest.TestCase):
     def test_slot_limit_3_slots_5_jobs(self):
         d, env = home('slots')
@@ -884,6 +893,67 @@ class TestSatq(unittest.TestCase):
         self.assertTrue(s0['busy'])
         self.assertEqual((s0['satq_pid'], s0['satq_alive'], s0['job_alive']), (new.pid, True, True))
         self.assertGreater(s0['rss_gb'], 0)
+
+    def test_status_lists_a_waiting_job_from_its_first_check_with_what_it_lacks(self):
+        # a waiting job records what it lacks (its phase) before it lets the admission lock go, and satq status reads
+        # the waiting jobs under that lock, so status never shows a phase the job has not found. A job that lacks only
+        # memory (vm_stat, slowed to 1 s, reports 1 GB) is stopped (SIGSTOP) while status looks, twice: while it waits
+        # for the lock to make its first check (status does not list it: it has found nothing yet), and the instant it
+        # lets go of the lock after that check (status lists it as waiting for memory, not for a slot)
+        d, env = home('phase')
+        slow = write(d, 'vm_stat-slow.sh', '#!/bin/sh\nsleep 1\n'
+                                           'echo "Mach Virtual Memory Statistics: (page size of 16384 bytes)"\n'
+                                           'echo "Pages free: 65536."\necho "Pages inactive: 0."\n'
+                                           'echo "Pages speculative: 0."\n')
+        os.chmod(slow, 0o755)
+        senv = dict(env, SATQ_VM_STAT=fake_vm_stat(d, 1))      # satq status reads memory too: without the delay
+        os.makedirs(os.path.join(d, 'run'), exist_ok=True)
+        # the run file of a satq that has died (no process has pid 999999): the job removes it just before its first
+        # try, so once it has gone the job is about to take the admission lock
+        stale = write(os.path.join(d, 'run'), 'satq-999999.json', '{}')
+        looks = []
+
+        def look(pid):              # (the job is stopped meanwhile)
+            st = json.loads(tool(senv, SATQ, 'status', '--json').stdout)
+            looks.append([w['phase'] for w in st['waiting'] if w['satq_pid'] == pid])
+        with open(os.path.join(d, 'locks', 'satq-admit.lock'), 'a+') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            job = start(dict(env, SATQ_VM_STAT=slow), SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 60, '--lane',
+                        't-phase', '--mem-gb', 50, '--cap', 5, '--', '/usr/bin/true')
+            self.addCleanup(lambda: (job.kill(), job.wait()))
+            poll(lambda: not os.path.exists(stale), 10, 0.01)
+            time.sleep(0.3)                                     # it waits for the lock now, to make its first check
+            os.kill(job.pid, signal.SIGSTOP)
+            fcntl.flock(lk, fcntl.LOCK_UN)
+            try:
+                look(job.pid)
+            finally:
+                os.kill(job.pid, signal.SIGCONT)
+            end = time.time() + 20
+            while time.time() < end and lock_free(lk):          # until the job holds the lock: its first check
+                fcntl.flock(lk, fcntl.LOCK_UN)
+                time.sleep(0.001)
+            held = time.time() < end
+            while held and time.time() < end and not lock_free(lk):    # until it lets go of it
+                pass
+            let_go = held and time.time() < end
+            if let_go:
+                os.kill(job.pid, signal.SIGSTOP)                # at once (this process holds the lock now)
+            fcntl.flock(lk, fcntl.LOCK_UN)
+            if let_go:
+                try:
+                    look(job.pid)
+                finally:
+                    os.kill(job.pid, signal.SIGCONT)
+        job.send_signal(signal.SIGTERM)
+        rc, err = finish(job, 60)
+        print('    a job lacking only memory, as satq status lists it: while it waited to make its first check %s; '
+              'the instant it let go of the lock after that check %s' % tuple(looks + [None] * (2 - len(looks))),
+              file=sys.stderr)
+        self.assertFalse(os.path.exists(stale))
+        self.assertTrue(let_go, 'the job never held the admission lock, or never let go of it')
+        self.assertEqual(looks, [[], ['waiting for memory']])
+        self.assertEqual((rc, [r['status'] for r in tsv(d)]), (128 + signal.SIGTERM, ['aborted']), err)
 
     def test_aging_survives_wall_clock_steps(self):
         # how long a job has waited, and which of two jobs came first, are measured on the uptime clock, which never

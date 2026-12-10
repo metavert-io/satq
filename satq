@@ -217,9 +217,9 @@ def write_slot(f, info):
 
 def admit_lock(timeout):
     """The admission lock, held while a waiting job checks memory once more before it takes its slot and records its
-    admission, while it makes its ticket, while an admitted job's slot file is rewritten and while satq status reads
-    the slots: an admission is one step for everyone else, and never reads a half-written slot file. Returns the open
-    file, or None after `timeout` seconds."""
+    admission (or, if it is not admitted, what it lacks), while it makes its ticket, while an admitted job's slot file
+    is rewritten and while satq status reads the slots and the waiting jobs: an admission is one step for everyone
+    else, and never reads a half-written slot file. Returns the open file, or None after `timeout` seconds."""
     lk = open(os.path.join(pt.LOCKS, 'satq-admit.lock'), 'a+')
     if pt.flock_wait(lk, fcntl.LOCK_EX, timeout):
         return lk
@@ -403,7 +403,12 @@ def admit(a, info, state, deadline, since_up):
     lock and, once there is one, checks under the lock straight away: the first job to get the lock takes the slot if
     it fits, and the others find it taken at a glance. A job that waited for the lock in vain (POLL_S at most) tries
     again as one that lacked a slot does, without another look. So no job holds the lock while it waits, and none
-    checks memory under it but to be admitted."""
+    checks memory under it but to be admitted.
+
+    The job's phase, in its run file (state) for satq status, is what it last found lacking. It has none before its
+    first check, which is made under the lock (a job without a ticket checks only there), and a check under the lock
+    records it before letting the lock go: status, which reads under the lock, is never behind such a check, and never
+    shows a phase the job has not found. A look without the lock records it right after the look."""
     me = {'satq_pid': os.getpid(), 'lane': a.lane, 'since': state['since'], 'since_up': since_up, 'mem_gb': a.mem_gb,
           'reserve_gb': a.reserve_gb, 'slots': a.slots, 'aging_s': a.aging_s}
     mine = (since_up, me['satq_pid'])
@@ -473,6 +478,13 @@ def admit(a, info, state, deadline, since_up):
             return 'ok', (free[0], avail, grow)
         return 'first', dict(them, lacks='slot')
 
+    def record_phase(why, detail):
+        """Record what this job waits for, from what a try lacked (why, detail), in its run file for satq status."""
+        lacks = detail['lacks'] if why == 'first' else why
+        phase = 'waiting for memory' if lacks == 'memory' else 'waiting for a slot'
+        if state.get('phase') != phase:
+            set_phase(state, phase)
+
     def attempt(first, race):
         """One try: ('ok', (k, slot file)), the slot taken and the admission recorded, or (why, detail) holding no
         slot; why also 'late', or 'busy' if the admission lock stayed busy (detail 'late' if a look had found room).
@@ -514,6 +526,7 @@ def admit(a, info, state, deadline, since_up):
                         ticket_drop(q['ticket'])        # with the admission, under the lock: never in both
                         q['ticket'] = None
                     return 'ok', (k, f)
+            record_phase(why, detail)                   # before the lock is let go: satq status reads under it
             if q['ticket'] is None:
                 tickets(prune=True)                     # removes the tickets of satq processes that have died
                 q['ticket'] = ticket_take(me)
@@ -579,9 +592,7 @@ def admit(a, info, state, deadline, since_up):
             q['kept'] = frozenset(detail['free']) if q['lacks'] == 'kept' else None
             if why != 'slot':
                 q['next_mem'] = time.monotonic() + interval()
-            phase = 'waiting for memory' if lacks == 'memory' else 'waiting for a slot'
-            if state.get('phase') != phase:
-                set_phase(state, phase)
+            record_phase(why, detail)       # (a try under the lock has recorded it already, before letting it go)
             if why not in said:
                 said.add(why)
                 if why == 'slot':
@@ -700,7 +711,7 @@ def cmd_run(a):
 
     slot_f = None
     try:
-        set_phase(state, 'waiting for a slot')
+        # no phase yet: satq status lists the job once a check has found what it lacks (admit records it)
         info = {'satq_pid': os.getpid(), 'lane': a.lane, 'mem_gb': a.mem_gb, 'cap_s': a.cap, 'cmd': row['cmd'][:300]}
         got, why = admit(a, info, state, deadline, u_sub)
         if got is None:
@@ -936,7 +947,9 @@ def cmd_status(a):
     lk = None
     if os.path.isdir(pt.LOCKS):
         try:
-            lk = admit_lock(STATUS_LOCK_S)      # no admission is half-way while the slots and waiting jobs are read
+            # under it, no admission is half-way while the slots and the waiting jobs are read, and every check a
+            # waiting job made under it has recorded what it lacked
+            lk = admit_lock(STATUS_LOCK_S)
         except OSError:
             lk = None
     try:
