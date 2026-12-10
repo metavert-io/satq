@@ -785,7 +785,7 @@ class TestLanes(unittest.TestCase):
         a = lanes(env, 'add', '--lane', 't-cap2x', '--pid', p.pid, '--cap', 2)
         self.assertIn('not a process-group leader', a.stderr)
         first = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
-        time.sleep(4)
+        time.sleep(5)   # past 2 x 2 s with a second to spare: ps gives whole-second start times; ages are rounded
         stale = json.loads(lanes(env, 'reap', '--stale', '--json').stdout)
         k = lanes(env, 'reap', '--stale', '--kill', '--grace', 2)
         p.wait(timeout=10)
