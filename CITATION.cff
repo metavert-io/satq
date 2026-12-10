@@ -4,8 +4,7 @@ type: software
 title: "satq: a machine-wide job queue for solver runs on macOS"
 version: 1.0.0
 date-released: 2026-12-09
-# TODO(release-day): once Zenodo has minted the DOI for this release, add it here as "doi: 10.5281/zenodo.NNNNNNNN"
-# (a placeholder, not a real DOI).
+doi: 10.5281/zenodo.25028345
 license: MIT
 repository-code: "https://github.com/metavert-io/satq"
 authors:

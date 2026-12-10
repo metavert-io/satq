@@ -1,7 +1,6 @@
 # satq
 
-<!-- TODO(release-day): add the Zenodo DOI badge once Zenodo has minted the DOI (placeholder, not a real DOI):
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.NNNNNNNN.svg)](https://doi.org/10.5281/zenodo.NNNNNNNN) -->
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25028345.svg)](https://doi.org/10.5281/zenodo.25028345)
 [![test](https://github.com/metavert-io/satq/actions/workflows/test.yml/badge.svg)](https://github.com/metavert-io/satq/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -452,8 +451,6 @@ side.
 If satq helps your work, please cite it. [CITATION.cff](CITATION.cff) has the details, and GitHub's "Cite this
 repository" button formats them. In BibTeX:
 
-<!-- TODO(release-day): once Zenodo has minted the DOI, add doi = {10.5281/zenodo.NNNNNNNN} to the entry below
-(a placeholder, not a real DOI). -->
 ```bibtex
 @software{radoff_satq_2026,
   author  = {Radoff, Jon},
@@ -461,6 +458,7 @@ repository" button formats them. In BibTeX:
   year    = {2026},
   month   = dec,
   version = {1.0.0},
+  doi     = {10.5281/zenodo.25028345},
   url     = {https://github.com/metavert-io/satq}
 }
 ```
