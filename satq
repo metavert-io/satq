@@ -115,7 +115,8 @@ STATUS_LOCK_S = 2.0     # satq status waits this long for the admission lock (an
 VM_STAT = os.environ.get('SATQ_VM_STAT') or '/usr/bin/vm_stat'      # for tests only: one that reports fixed memory
 # How long a job has waited, and which of two jobs came first, are measured on this clock, not in UTC: it never steps
 # (an NTP correction or a changed date moves UTC, not it), and it reads the same in every process. On macOS it is
-# CLOCK_UPTIME_RAW, the clock of time.monotonic(), which stops while the Mac sleeps.
+# CLOCK_UPTIME_RAW, which stops while the Mac sleeps. Read it with time.clock_gettime (uptime()), not time.monotonic():
+# on Python 3.9 time.monotonic() counts from the start of each process, so two satq processes could not compare it.
 UPTIME_CLOCK = getattr(time, 'CLOCK_UPTIME_RAW', time.CLOCK_MONOTONIC)
 
 
@@ -408,8 +409,8 @@ def admit(a, info, state, deadline, since_up):
     mine = (since_up, me['satq_pid'])
     need = a.mem_gb + a.reserve_gb
     q = {'ticket': None,
-         'lacks': 'slot',   # what its last try lacked: 'slot', 'memory', or 'kept' (it left the only free slot that a
-                            # job that goes first could use to that job)
+         'lacks': 'slot',   # what its last try lacked: 'slot' (also when the lock stayed busy), 'memory', or 'kept'
+                            # (it left the only free slot that a job that goes first could use to that job)
          'next_mem': 0.0,   # no memory check before then (monotonic), unless this job goes first or something changed
          'first': False,    # at its last look this job went first: it looks at every poll, not every --mem-recheck
          'aged': False,     # at its last look it had waited SATQ_AGING_S
@@ -475,7 +476,7 @@ def admit(a, info, state, deadline, since_up):
     def attempt(first, race):
         """One try: ('ok', (k, slot file)), the slot taken and the admission recorded, or (why, detail) holding no
         slot; why also 'late', or 'busy' if the admission lock stayed busy (detail 'late' if a look had found room).
-        race: it lacked a slot, so it checks under the lock as soon as one is free."""
+        race: it lacked a slot, or the lock stayed busy, so it checks under the lock as soon as one is free."""
         if q['ticket'] is not None:                     # (a job without a ticket goes straight to the lock)
             if race:
                 if all(slot_state(m) is not None for m in range(a.slots)):
@@ -567,8 +568,8 @@ def admit(a, info, state, deadline, since_up):
                 return None, now_why
             if now_why == 'busy':
                 # the lock stayed busy for a while: try again at once, going straight for the lock while one of its
-                # slots is free, as a job that lacked a slot does. Its look found room already: looking again before
-                # every try (vm_stat, ps) would only load the machine while something holds the lock up
+                # slots is free, as a job that lacked a slot does. A job whose look had found room does not look again
+                # first: vm_stat and ps before every try would only load the machine while the lock is held up
                 why = detail or why
                 q['lacks'], q['kept'], q['next_mem'] = 'slot', None, 0.0
                 continue

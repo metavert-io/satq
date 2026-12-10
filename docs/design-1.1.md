@@ -49,16 +49,18 @@ A crowd of waiting jobs does not crowd the admission lock:
 - a job waiting for memory checks it (`vm_stat`, `ps`) without the lock, and takes the lock only when that check
   finds room;
 - a job waiting for a slot takes the lock as soon as it sees one free, and checks there: the first job to get the
-  lock takes the slot, and the others find it taken at a glance. A freed slot costs one memory check, not one for
-  each waiting job;
+  lock takes the slot if it fits, and the others find it taken at a glance. A freed slot costs one memory check, not
+  one for each waiting job, when that first job fits; each job that gets the lock but lacks memory adds one, and from
+  then on waits for memory as above;
 - each job also takes the lock at its first try, which makes its ticket (below) if it has to wait;
 - it waits at most 2 seconds for the lock, then tries again straight away, as long as one of its slots is free,
   without checking memory again first; it gives `vm_stat` and `ps` at most 10 seconds each. It keeps touching its
   ticket meanwhile, so it never loses its turn for being stuck behind the lock;
 - memory checks are spread out: a job checks every `--mem-recheck` seconds, or every 0.25 seconds times the number of
   jobs waiting if that is longer, plus up to a tenth more at random. However many jobs wait, they check about four
-  times a second at most, and jobs started together drift apart. The job that goes first still checks every 2
-  seconds.
+  times a second at most, and jobs started together drift apart. Two moments bring more checks at once: when a slot
+  frees (above), and when a job that went first has started or gone, since each job that held back for it then
+  checks straight away. The job that goes first still checks every 2 seconds.
 
 So the lock is held only for admissions, tickets and quick writes: running jobs publish their process id in their
 slot files (a write under the lock) without waiting long, and `satq status` gets the lock in a moment.
@@ -92,11 +94,12 @@ once when it reaches `SATQ_AGING_S` and when an older job that went first has st
 back tries again as soon as another slot is free or the job it held back for has started or gone, rather than at its
 next memory check.
 
-How long a job has waited, and which of two jobs came first, are measured on the uptime clock (`CLOCK_UPTIME_RAW`,
-the clock of Python's `time.monotonic()` on macOS), which reads the same in every process and is never stepped: each
-ticket records `since_up`, when its job came on that clock, as well as `since` in UTC. Setting the date, or an NTP
-correction, changes neither who goes first nor when. Like satq's other timers, the uptime clock stops while the Mac
-sleeps.
+How long a job has waited, and which of two jobs came first, are measured on the uptime clock (`CLOCK_UPTIME_RAW`),
+which reads the same in every process and is never stepped: each ticket records `since_up`, when its job came on
+that clock, as well as `since` in UTC. Setting the date, or an NTP correction, changes neither who goes first nor
+when. satq reads the clock with `time.clock_gettime`, not `time.monotonic()`: on Python 3.9, `time.monotonic()`
+counts from the start of each process, so two satq processes could not compare its readings. Like satq's other
+timers, the uptime clock stops while the Mac sleeps.
 
 The trade-off: while the old job goes first and does not fit yet, no newer job starts. The running jobs drain, and
 slots and memory stand idle until it fits, for at most the time the running jobs still have to run. A smaller

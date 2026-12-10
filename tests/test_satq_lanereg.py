@@ -738,9 +738,10 @@ class TestSatq(unittest.TestCase):
 
     def test_waiting_jobs_do_not_crowd_the_admission_lock(self):
         # Waiting jobs take the admission lock only to be admitted, and once to make their ticket. 1: a job waiting for
-        # a slot keeps checking in (touching its ticket) while another process holds the lock for 7 s: it looks for a
-        # free slot without the lock. 2: ten jobs waiting for memory next to a free slot check memory (vm_stat) without
-        # the lock, and less often than --mem-recheck 0.2 asks: with 11 jobs waiting, each about every 11 x 0.25 s
+        # a slot keeps checking in (touching its ticket) while another process holds the lock for 7 s, so it keeps its
+        # turn: it never waits long for the lock (this part alone would not show that it looks without the lock). 2:
+        # ten jobs waiting for memory next to a free slot check memory (vm_stat) without the lock, and less often than
+        # --mem-recheck 0.2 asks: with 11 jobs waiting, each about every 11 x 0.25 s
         d, env = home('crowd')
         lock, calls = os.path.join(d, 'locks', 'satq-admit.lock'), os.path.join(d, 'vm_stat.log')
         env['SATQ_VM_STAT'] = spy_vm_stat(d, 10, lock, calls)
