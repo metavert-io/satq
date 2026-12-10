@@ -2,9 +2,10 @@
 
 Every test uses its own SATQ_HOME and SATQ_LOCKS under OUT, so your real slots, satq.tsv and lanes.tsv are never
 touched, and one test's reap can never see another test's jobs. Runs that are not about memory pass --reserve-gb 0,
-so they do not depend on how much memory the machine has free. A harmless process whose command line holds MARKER
-(made protected through SATQ_PROTECT) stands in for an agent or a system process. The tools run with the same
-Python as this file:
+so they do not depend on how much memory the machine has free; runs that are about memory point SATQ_VM_STAT (for
+tests only) at a fake vm_stat that reports a fixed amount. A harmless process whose command line holds MARKER (made
+protected through SATQ_PROTECT) stands in for an agent or a system process. The tools run with the same Python as
+this file:
 
     python3 -I tests/test_satq_lanereg.py -v
     /usr/bin/python3 -I tests/test_satq_lanereg.py -v        # macOS's own Python 3.9
@@ -12,6 +13,7 @@ OUT: $SATQ_TEST_OUT, else a new temporary folder. macOS only.
 """
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -28,7 +30,7 @@ MARKER = 'satq-test-protected-4f1c'
 # set before proctree is imported (it reads them once), and inherited by every tool the tests start
 os.environ['SATQ_PROTECT'] = MARKER
 os.environ['SATQ_HOME'] = os.path.join(OUT, 'unused-home')       # this process never writes there; never your own
-for _k in ('SATQ_LOCKS', 'SATQ_PS', 'SATQ_SLOTS', 'SATQ_RESERVE_GB', 'LANE_HEARTBEAT'):
+for _k in ('SATQ_LOCKS', 'SATQ_PS', 'SATQ_SLOTS', 'SATQ_RESERVE_GB', 'SATQ_AGING_S', 'SATQ_VM_STAT', 'LANE_HEARTBEAT'):
     os.environ.pop(_k, None)
 sys.path.insert(0, T)
 import proctree as pt  # noqa: E402   (only its pure helpers and explicit paths are used here)
@@ -72,6 +74,32 @@ def mark(what):
     with open(sys.argv[1], 'a') as f:
         fcntl.flock(f, fcntl.LOCK_EX); f.write('%.3f %s\n' % (time.time(), what))
 mark('start'); time.sleep(float(sys.argv[2])); mark('end')
+'''
+
+# usage: tagged.py LOG TAG SECONDS: appends "<time> TAG start" and, SECONDS later, "<time> TAG end" to LOG
+TAGGED = r'''
+import fcntl, sys, time
+def mark(what):
+    with open(sys.argv[1], 'a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX); f.write('%.3f %s %s\n' % (time.time(), sys.argv[2], what))
+mark('start'); time.sleep(float(sys.argv[3])); mark('end')
+'''
+
+# stands in for a satq 1.0 waiting for memory: it holds a slot, with no admission recorded in the slot file, and its
+# run file says that it is waiting. usage: OLD_WAITER SLOT_FILE RUN_FILE_PATTERN READY_FILE
+OLD_WAITER = r'''
+import fcntl, json, os, sys, time
+slot, run, ready = sys.argv[1:4]
+f = open(slot, 'a+')
+fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+info = {'satq_pid': os.getpid(), 'lane': 't-old', 'mem_gb': 50, 'cap_s': 60, 'since': '2026-12-01T00:00:00.000Z',
+        'cmd': 'old'}
+f.seek(0); f.truncate(); f.write(json.dumps(info)); f.flush()
+os.makedirs(os.path.dirname(run), exist_ok=True)
+with open(run % os.getpid(), 'w') as g:
+    json.dump(dict(info, slot=0, phase='waiting for memory'), g)
+open(ready, 'w').close()
+time.sleep(120)
 '''
 
 DUMMY_PROTECTED = [PY, '-c', 'import time; time.sleep(120)', MARKER]    # a harmless "protected" process
@@ -158,6 +186,30 @@ def one_line(s):
     return s.strip().replace('\n', ' | ')
 
 
+def fake_vm_stat(d, gb):
+    """A vm_stat (for SATQ_VM_STAT) that always reports `gb` GB free and nothing inactive or speculative."""
+    p = write(d, 'vm_stat.sh', '#!/bin/sh\necho "Mach Virtual Memory Statistics: (page size of 16384 bytes)"\n'
+                               'echo "Pages free: %d."\necho "Pages inactive: 0."\necho "Pages speculative: 0."\n'
+              % int(gb * 2 ** 30 / 16384))
+    os.chmod(p, 0o755)
+    return p
+
+
+def spans(log):
+    """{tag: [start, end]} (times) from a log written by TAGGED."""
+    out = {}
+    if os.path.exists(log):
+        for line in read(log).splitlines():
+            t, tag, what = line.split()
+            out.setdefault(tag, [None, None])[0 if what == 'start' else 1] = float(t)
+    return out
+
+
+def counted(st):
+    """The satq pids a `satq status --json` counts: busy slots' holders, then waiting jobs."""
+    return [s['satq_pid'] for s in st['slots'] if s['busy']] + [w['satq_pid'] for w in st['waiting']]
+
+
 class TestSatq(unittest.TestCase):
     def test_slot_limit_3_slots_5_jobs(self):
         d, env = home('slots')
@@ -165,18 +217,25 @@ class TestSatq(unittest.TestCase):
         jobs = [start(env, SATQ, *RUN, '--lane', 't-slots', '--slots', 3, '--mem-gb', 0, '--cap', 60, '--grace', 2,
                       '--', PY, '-I', stamp, log, 4) for _ in range(5)]
 
+        looks = []
+
         def status():
-            return json.loads(tool(env, SATQ, 'status', '--slots', 3, '--json').stdout)
+            looks.append(json.loads(tool(env, SATQ, 'status', '--slots', 3, '--json').stdout))
+            return looks[-1]
         st = poll(lambda: (lambda s: s if (s['busy'], len(s['waiting'])) == (3, 2) else None)(status()), 3.5) \
             or status()
         done = [finish(j) for j in jobs]
         rcs, errs = [x[0] for x in done], [x[1] for x in done]
         self.assertEqual(rcs, [0] * 5, errs)
-        print('    status while full: %d busy of %d slots, %d waiting' % (st['busy'], len(st['slots']),
-                                                                       len(st['waiting'])), file=sys.stderr)
+        print('    status while full: %d busy of %d slots, %d waiting; %d looks' % (
+            st['busy'], len(st['slots']), len(st['waiting']), len(looks)), file=sys.stderr)
         self.assertEqual(st['busy'], 3)
         self.assertEqual(len(st['waiting']), 2)
         self.assertTrue(all(w['phase'] == 'waiting for a slot' for w in st['waiting']))
+        self.assertEqual(len(set(counted(st))), 5)                  # the five jobs, each once
+        self.assertEqual([w for w in st['waiting'] if 'slot' in w], [])     # a waiting job holds no slot
+        for s in looks:                                             # in every look, busy or waiting, never both
+            self.assertEqual(len(counted(s)), len(set(counted(s))), s)
         ev = sorted((float(t), 1 if w == 'start' else -1) for t, w in (l.split() for l in read(log).splitlines()))
         run, peak = 0, 0
         for _, x in sorted(ev, key=lambda e: (e[0], e[1])):   # an end at the same instant counts first
@@ -291,6 +350,177 @@ class TestSatq(unittest.TestCase):
         self.assertEqual(rc1, 0, err1)
         self.assertGreaterEqual(st['promised_gb'], 5.5)
         self.assertEqual(r2.returncode, 75)
+
+    def test_big_memory_waiter_does_not_block_a_small_job(self):
+        # 10 GB free (a fake vm_stat) and 2 slots. A (6 GB) runs; B (9 GB) has to wait for memory; C (1 GB) fits next to
+        # A. B waits holding no slot, so C takes the second slot at once (in 1.0, B sat on it until A had ended)
+        d, env = home('hol')
+        env['SATQ_VM_STAT'] = fake_vm_stat(d, 10)
+        tagged, log = write(d, 'tagged.py', TAGGED), os.path.join(d, 'spans.log')
+        base = ['run', '--reserve-gb', 0, '--admit-timeout', 60, '--slots', 2, '--mem-recheck', 0.3, '--cap', 60,
+                '--lane', 't-hol']
+        a = start(env, SATQ, *base, '--mem-gb', 6, '--', PY, '-I', tagged, log, 'A', 6)
+        poll(lambda: 'A' in spans(log), 10, 0.1)
+        b = start(env, SATQ, *base, '--mem-gb', 9, '--', PY, '-I', tagged, log, 'B', 0.5)
+
+        def status():
+            return json.loads(tool(env, SATQ, 'status', '--slots', 2, '--json').stdout)
+        st = poll(lambda: (lambda s: s if [(w['satq_pid'], w['phase']) for w in s['waiting']]
+                           == [(b.pid, 'waiting for memory')] else None)(status()), 5) or status()
+        c = start(env, SATQ, *base, '--mem-gb', 1, '--', PY, '-I', tagged, log, 'C', 0.5)
+        done = {n: finish(j, 60) for n, j in (('A', a), ('B', b), ('C', c))}
+        sp = spans(log)
+        print('    A 6 GB runs, B 9 GB waits, C 1 GB: C started %.1fs before A ended, B %.1fs after' % (
+            sp['A'][1] - sp['C'][0], sp['B'][0] - sp['A'][1]), file=sys.stderr)
+        self.assertEqual({n: rc for n, (rc, _) in done.items()}, {'A': 0, 'B': 0, 'C': 0}, done)
+        self.assertEqual((st['busy'], len(st['waiting'])), (1, 1))         # B waits, holding no slot
+        self.assertNotIn(b.pid, [s.get('satq_pid') for s in st['slots']])
+        self.assertIn('waiting for memory', done['B'][1])
+        self.assertLess(sp['C'][0], sp['A'][1])          # C ran while A still ran: it did not queue behind B
+        self.assertGreater(sp['B'][0], sp['A'][1])       # B started once A's memory was free
+
+    def test_no_overcommit_when_jobs_are_admitted_at_once(self):
+        # 10 GB free (fake), 8 slots and 8 jobs of 2 to 5 GB (25 GB in all), started together: each would fit alone,
+        # but the jobs that run at the same time never add up to more than 10 GB
+        d, env = home('overcommit')
+        env['SATQ_VM_STAT'] = fake_vm_stat(d, 10)
+        tagged, log = write(d, 'tagged.py', TAGGED), os.path.join(d, 'spans.log')
+        mems = [3, 3, 3, 3, 2, 2, 4, 5]
+        jobs = [start(env, SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 90, '--slots', 8, '--mem-recheck', 0.3,
+                      '--lane', 't-over', '--mem-gb', m, '--cap', 60, '--', PY, '-I', tagged, log, 'j%d:%d' % (i, m),
+                      1.5) for i, m in enumerate(mems)]
+        done = [finish(j, 120) for j in jobs]
+        self.assertEqual([rc for rc, _ in done], [0] * len(mems), [err for _, err in done])
+        ev = sorted([(se[0], 1, t) for t, se in spans(log).items()] + [(se[1], -1, t) for t, se in spans(log).items()])
+        gb = most = n = peak_n = 0
+        for _, x, tag in ev:                # an end at the same instant counts first
+            gb += x * int(tag.split(':')[1])
+            n += x
+            most, peak_n = max(most, gb), max(peak_n, n)
+        print('    8 jobs, 25 GB in all, 10 GB free: at most %d GB (%d jobs) at once' % (most, peak_n),
+              file=sys.stderr)
+        self.assertEqual(len(ev), 2 * len(mems))
+        self.assertLessEqual(most, 10)
+        self.assertGreaterEqual(peak_n, 2)  # and not one at a time: the gate is no stricter than it has to be
+
+    def test_a_job_that_has_waited_long_goes_first(self):
+        # 10 GB free (fake), SATQ_AGING_S=4. Small jobs (4 GB, 3 s) keep coming, one or two running at any time, so a
+        # big job (9 GB) never sees 9 GB free by itself. Before it has waited 4 s, newer small jobs start ahead of it;
+        # after that none does until it has started, and it starts once the small jobs running then have ended
+        d, env = home('aging')
+        env.update(SATQ_VM_STAT=fake_vm_stat(d, 10), SATQ_AGING_S='4')
+        tagged, log = write(d, 'tagged.py', TAGGED), os.path.join(d, 'spans.log')
+        base = ['run', '--reserve-gb', 0, '--admit-timeout', 90, '--slots', 6, '--mem-recheck', 0.3, '--cap', 60,
+                '--lane', 't-aging']
+
+        def job(tag, gb, secs):
+            return start(env, SATQ, *base, '--mem-gb', gb, '--', PY, '-I', tagged, log, tag, secs)
+        jobs = {'s0': job('s0', 4, 3)}
+        time.sleep(1.5)
+        jobs['s1'] = job('s1', 4, 3)
+        time.sleep(0.3)
+        jobs['big'] = job('big', 9, 1)
+        time.sleep(1.2)
+        n, end = 2, time.time() + 30
+        while 'big' not in spans(log) and time.time() < end:      # newer small jobs, every 1.5 s, until big starts
+            jobs['s%d' % n] = job('s%d' % n, 4, 3)
+            n += 1
+            time.sleep(1.5)
+        done = {t: finish(p, 120) for t, p in jobs.items()}
+        self.assertEqual([t for t, (rc, _) in done.items() if rc != 0], [], done)
+        rows = {shlex.split(r['cmd'])[-2]: r for r in tsv(d)}
+
+        def since(t):                       # when its satq was started
+            return pt.utc_epoch(rows[t]['start_utc']) - float(rows[t]['wait_s'])
+
+        def began(t):
+            return pt.utc_epoch(rows[t]['start_utc'])
+        newer = [t for t in rows if t != 'big' and since(t) > since('big')]
+        ahead = sorted((t for t in newer if began(t) < began('big')), key=began)
+        aged = since('big') + 4
+        print('    big job waited %.1fs (aging 4 s) while %d newer small jobs came; %s started ahead of it, the last '
+              '%.1fs after it had come' % (began('big') - since('big'), len(newer), ahead,
+                                           began(ahead[-1]) - since('big') if ahead else 0), file=sys.stderr)
+        self.assertTrue(ahead)                                          # newer jobs may go ahead at first ...
+        self.assertEqual([t for t in ahead if began(t) > aged + 0.5], [])   # ... but not once it has waited 4 s
+        self.assertLess(began('big') - since('big'), 4 + 3 + 3)        # then it starts as the running jobs end
+        self.assertTrue([t for t in newer if began(t) > began('big')])  # though newer jobs were still coming
+        self.assertTrue(any('goes first' in err for _, err in done.values()))
+
+    def test_going_first_only_helps_a_job_that_can_fit(self):
+        # SATQ_AGING_S=0 (a job goes first at once) and 10 GB free (fake). A job that needs more than the machine could
+        # ever give it holds no one back; one that fits once the running jobs have ended does: a newer job starts only
+        # if it leaves it its memory
+        d, env = home('valves')
+        env.update(SATQ_VM_STAT=fake_vm_stat(d, 10), SATQ_AGING_S='0')
+        tagged, log = write(d, 'tagged.py', TAGGED), os.path.join(d, 'spans.log')
+        base = ['run', '--reserve-gb', 0, '--slots', 4, '--mem-recheck', 0.3, '--cap', 60, '--admit-timeout']
+        never = start(env, SATQ, *base, 4, '--lane', 't-never', '--mem-gb', 50, '--', '/usr/bin/true')
+        base.append(30)
+        time.sleep(1)
+        t = time.time()
+        small = tool(env, SATQ, *base, '--lane', 't-small', '--mem-gb', 1, '--', PY, '-I', tagged, log, 'small', 0.2)
+        took = time.time() - t
+        rc_never, _ = finish(never, 30)
+        run = start(env, SATQ, *base, '--lane', 't-run', '--mem-gb', 4, '--', PY, '-I', tagged, log, 'run', 4)
+        poll(lambda: 'run' in spans(log), 10, 0.1)
+        big = start(env, SATQ, *base, '--lane', 't-big', '--mem-gb', 9, '--', PY, '-I', tagged, log, 'big', 2)
+        poll(lambda: [w['phase'] for w in json.loads(tool(env, SATQ, 'status', '--json').stdout)['waiting']]
+             == ['waiting for memory'], 10)         # it has tried once, so it has a ticket: the next job is newer
+        newer = start(env, SATQ, *base, '--lane', 't-newer', '--mem-gb', 1, '--', PY, '-I', tagged, log, 'newer', 0.2)
+        done = [finish(j, 60) for j in (run, big, newer)]
+        sp = spans(log)
+        print('    a 50 GB job waiting: a 1 GB job ran in %.1fs; a 9 GB job waiting for a 4 GB one: a newer 1 GB job '
+              'started %.1fs after the 4 GB one ended' % (took, sp['newer'][0] - sp['run'][1]), file=sys.stderr)
+        self.assertEqual((small.returncode, rc_never), (0, 75), small.stderr)
+        self.assertLess(took, 3)                        # not held back by a job that could never start
+        self.assertEqual([rc for rc, _ in done], [0, 0, 0], [err for _, err in done])
+        self.assertGreater(sp['newer'][0], sp['run'][1])        # held back while the 9 GB job could not fit ...
+        self.assertIn('goes first', done[2][1])
+        self.assertLess(sp['newer'][0], sp['big'][1])           # ... then it ran next to it: 1 + 9 GB fit in 10
+
+    def test_status_counts_each_job_once(self):
+        # every satq is counted once by satq status, as a busy slot or as a waiting job: a stand-in for a satq 1.0
+        # holding slot 0 while it waits for memory (busy only), two jobs running in slots 1 and 2, a big job (with
+        # --slots 4) waiting for memory while slot 3 is free, and two small jobs (--slots 3) waiting for a slot
+        d, env = home('count')
+        env['SATQ_VM_STAT'] = fake_vm_stat(d, 10)
+        ready = os.path.join(d, 'old.ready')
+        old = subprocess.Popen([PY, '-I', '-c', OLD_WAITER, os.path.join(d, 'locks', 'satq-slot0'),
+                                os.path.join(d, 'run', 'satq-%d.json'), ready])
+        self.addCleanup(lambda: (old.kill(), old.wait()))
+        wait_file(ready)
+        base = ['run', '--reserve-gb', 0, '--admit-timeout', 60, '--mem-recheck', 0.3, '--cap', 60, '--lane', 't-count']
+        jobs = [start(env, SATQ, *base, '--slots', 3, '--mem-gb', 4, '--', '/bin/sleep', 10) for _ in range(2)]
+        looks = []
+
+        def status():
+            looks.append(json.loads(tool(env, SATQ, 'status', '--slots', 4, '--json').stdout))
+            return looks[-1]
+        poll(lambda: status()['busy'] == 3, 10)
+        big = start(env, SATQ, *base, '--slots', 4, '--mem-gb', 9, '--', '/bin/sleep', 0.5)
+        jobs += [big] + [start(env, SATQ, *base, '--slots', 3, '--mem-gb', 1, '--', '/bin/sleep', 0.5)
+                         for _ in range(2)]
+        want = [(big.pid, 'waiting for memory')] + [(j.pid, 'waiting for a slot') for j in jobs[3:]]
+        st = poll(lambda: (lambda s: s if sorted((w['satq_pid'], w['phase']) for w in s['waiting']) == sorted(want)
+                           else None)(status()), 8) or status()
+        for _ in range(5):
+            status()
+        text = tool(env, SATQ, 'status', '--slots', 4).stdout
+        old.kill()
+        old.wait()
+        done = [finish(j, 90) for j in jobs]
+        print('    1.0 stand-in in slot 0, 2 running, 3 waiting: busy %d, waiting %s, promised %s GB; %d looks' % (
+            st['busy'], [w['phase'] for w in st['waiting']], st['promised_gb'], len(looks)), file=sys.stderr)
+        self.assertEqual([rc for rc, _ in done], [0] * 5, [err for _, err in done])
+        self.assertEqual(st['busy'], 3)
+        self.assertEqual(sorted((w['satq_pid'], w['phase']) for w in st['waiting']), sorted(want))
+        self.assertEqual(st['promised_gb'], 8.0)        # the 1.0 job has not been admitted: it promises nothing
+        self.assertIn(old.pid, counted(st))
+        for s in looks:                                 # in every look, each satq at most once
+            self.assertEqual(len(counted(s)), len(set(counted(s))), s)
+            self.assertNotIn(old.pid, [w['satq_pid'] for w in s['waiting']])
+        self.assertRegex(text, r'slot 0  busy  lane t-old .* waiting for memory')
 
     def test_sigterm_to_satq_stops_the_job(self):
         d, env = home('abort')
@@ -853,6 +1083,9 @@ class TestSetup(unittest.TestCase):
                                                             '--cap', 5, '--', '/usr/bin/true']),
                  (SATQ, dict(env, SATQ_SLOTS='0'), ['run', '--admit-timeout', 1, '--lane', 'x', '--mem-gb', 0,
                                                     '--cap', 5, '--', '/usr/bin/true'])]
+        for aging in ('soon', '-1', 'nan', 'inf'):
+            cases.append((SATQ, dict(env, SATQ_AGING_S=aging), ['run', '--admit-timeout', 1, '--lane', 'x',
+                                                                '--mem-gb', 0, '--cap', 5, '--', '/usr/bin/true']))
         for path, e, args in cases:
             r = tool(e, path, *args)
             self.assertEqual(r.returncode, 2, (args, r.stderr))
