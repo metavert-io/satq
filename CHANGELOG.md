@@ -14,9 +14,10 @@ A job waiting for memory no longer holds a slot. [docs/design-1.1.md](docs/desig
 - A waiting job looks for a free slot and checks memory without the admission lock, and takes the lock only to be
   admitted, so a crowd of waiting jobs does not queue for it: a job waiting for memory when its check finds room, a
   job waiting for a slot as soon as one is free (the first to get the lock takes it; the others find it taken at a
-  glance, so a freed slot costs one memory check). It waits at most 2 seconds for the lock and gives `vm_stat` and
-  `ps` at most 10 seconds each. Memory checks are spread out: each job checks every `--mem-recheck` seconds, or every
-  0.25 seconds times the number of jobs waiting if that is longer, plus up to a tenth at random.
+  glance, so a freed slot costs one memory check). It waits at most 2 seconds for the lock at a time, and a job whose
+  check found room keeps trying for it without checking memory again; it gives `vm_stat` and `ps` at most 10 seconds
+  each. Memory checks are spread out: each job checks every `--mem-recheck` seconds, or every 0.25 seconds times the
+  number of jobs waiting if that is longer, plus up to a tenth at random.
 - Aging: a job that has waited longer than `SATQ_AGING_S` seconds (new; default 600) goes first. Jobs that came after
   it start only if they leave it a free slot and its memory, as long as its satq is still checking and it would fit
   once the running jobs have ended; given a choice of free slots, a newer job takes one the old job cannot use.
@@ -38,9 +39,10 @@ A job waiting for memory no longer holds a slot. [docs/design-1.1.md](docs/desig
   job that has waited long goes first, and checks at once when it reaches `SATQ_AGING_S` or when the job that went
   before it has started; the job others hold back for checks every 2 seconds; a newer job takes a slot the first job
   cannot use, or one freed after it held back; waiting jobs check without the admission lock and spread their memory
-  checks, and a freed slot brings one memory check, not one per waiting job; aging survives steps of the wall clock; a
-  check that ends past `--admit-timeout` says so; `satq status` counts each job once, next to a stand-in for a satq
-  1.0 job, answers while the admission lock is busy, and shows a job admitted while it waited as alive.
+  checks, and a freed slot brings one memory check, not one per waiting job; a job whose check found room waits out a
+  busy admission lock without checking again; aging survives steps of the wall clock; a check that ends past
+  `--admit-timeout` says so; `satq status` counts each job once, next to a stand-in for a satq 1.0 job, answers while
+  the admission lock is busy, and shows a job admitted while it waited as alive.
 - Unchanged: the options and their defaults (`--mem-recheck` is lengthened only while many jobs wait), the exit codes
   (75 still covers a job not admitted in time, for want of a slot or of memory), the `satq.tsv` columns (`wait_s` is
   still all the time before the job started), the `--json` fields and the protections. satq 1.0 and 1.1 can run side

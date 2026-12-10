@@ -52,8 +52,9 @@ A crowd of waiting jobs does not crowd the admission lock:
   lock takes the slot, and the others find it taken at a glance. A freed slot costs one memory check, not one for
   each waiting job;
 - each job also takes the lock at its first try, which makes its ticket (below) if it has to wait;
-- it waits at most 2 seconds for the lock, and gives `vm_stat` and `ps` at most 10 seconds each, then looks again: it
-  keeps touching its ticket, so it never loses its turn for being stuck behind the lock;
+- it waits at most 2 seconds for the lock, then tries again straight away, as long as one of its slots is free,
+  without checking memory again first; it gives `vm_stat` and `ps` at most 10 seconds each. It keeps touching its
+  ticket meanwhile, so it never loses its turn for being stuck behind the lock;
 - memory checks are spread out: a job checks every `--mem-recheck` seconds, or every 0.25 seconds times the number of
   jobs waiting if that is longer, plus up to a tenth more at random. However many jobs wait, they check about four
   times a second at most, and jobs started together drift apart. The job that goes first still checks every 2

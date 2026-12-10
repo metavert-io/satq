@@ -274,11 +274,13 @@ def counted(st):
     return [s['satq_pid'] for s in st['slots'] if s['busy']] + [w['satq_pid'] for w in st['waiting']]
 
 
-def file_vm_stat(d, memf):
-    """A vm_stat that reports as many GB free as the file memf says (a whole number), read at every call."""
-    p = write(d, 'vm_stat.sh', '#!/bin/sh\ngb=$(cat %s)\necho "Mach Virtual Memory Statistics: (page size of 16384 '
-                               'bytes)"\necho "Pages free: $((gb * 65536))."\necho "Pages inactive: 0."\n'
-                               'echo "Pages speculative: 0."\n' % shlex.quote(memf))
+def file_vm_stat(d, memf, log=None):
+    """A vm_stat that reports as many GB free as the file memf says (a whole number), read at every call; with log, it
+    first adds a line to that file at each call: the pid of the satq that ran it."""
+    p = write(d, 'vm_stat.sh', '#!/bin/sh\n' + ('echo $PPID >> %s\n' % shlex.quote(log) if log else '') +
+              'gb=$(cat %s)\necho "Mach Virtual Memory Statistics: (page size of 16384 bytes)"\n'
+              'echo "Pages free: $((gb * 65536))."\necho "Pages inactive: 0."\necho "Pages speculative: 0."\n'
+              % shlex.quote(memf))
     os.chmod(p, 0o755)
     return p
 
@@ -790,6 +792,37 @@ class TestSatq(unittest.TestCase):
         print('    12 jobs started together on 2 slots: %d memory checks' % n, file=sys.stderr)
         self.assertEqual([rc for rc, _ in done], [0] * 12, [err for _, err in done])
         self.assertLessEqual(n, 16)
+
+    def test_a_job_that_found_room_waits_out_a_busy_lock_without_checking_again(self):
+        # three jobs waiting for memory (--mem-recheck 1; vm_stat reports 1 GB, then 50 GB) find room while another
+        # process holds the admission lock for 8 s. Each checks memory once, then keeps trying for the lock (2 s at a
+        # time) without checking memory before each try, which would make 4 checks each; once the lock is free, all
+        # three start
+        d, env = home('busy-lock')
+        memf, calls = write(d, 'mem_gb', '1'), os.path.join(d, 'vm_stat.log')
+        env['SATQ_VM_STAT'] = file_vm_stat(d, memf, calls)
+        lock = os.path.join(d, 'locks', 'satq-admit.lock')
+        ws = [start(env, SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 60, '--slots', 3, '--lane', 't-busy',
+                    '--mem-gb', 2, '--mem-recheck', 1, '--cap', 30, '--', '/usr/bin/true') for _ in range(3)]
+        try:
+            for w in ws:
+                ticket_of(d, w.pid)
+            time.sleep(1)
+            with open(lock, 'a+') as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                write(d, 'mem_gb', '50')
+                n0 = len(read(calls).splitlines())
+                time.sleep(8)
+                seen = read(calls).splitlines()[n0:]
+        finally:
+            write(d, 'mem_gb', '50')            # whatever happened, they start once the lock is free
+            done = [finish(w, 60) for w in ws]
+        per = [seen.count(str(w.pid)) for w in ws]
+        print('    3 jobs found room while the admission lock was held for 8 s: memory checks per job %s' % per,
+              file=sys.stderr)
+        self.assertEqual([rc for rc, _ in done], [0] * 3, [err for _, err in done])
+        self.assertTrue(seen)
+        self.assertLessEqual(max(per), 2)
 
     def test_a_check_that_ends_past_the_timeout_says_so(self):
         # a check that finds a slot and memory but ends after --admit-timeout does not admit the job (exit 75), and satq

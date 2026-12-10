@@ -398,9 +398,11 @@ def admit(a, info, state, deadline, since_up):
 
     The first try is made under the admission lock, which also makes the job's ticket. After that a job that lacked
     memory looks without the lock first (look): only if that look finds room does it take the lock and check again,
-    and that check admits it. A job that lacked a slot looks for a free one without the lock and, once there is one,
-    checks under the lock straight away: the first job to get the lock takes the slot, and the others find it taken
-    at a glance. So no job holds the lock while it waits, and none checks memory under it but to be admitted."""
+    and that check admits it if the room is still there. A job that lacked a slot looks for a free one without the
+    lock and, once there is one, checks under the lock straight away: the first job to get the lock takes the slot if
+    it fits, and the others find it taken at a glance. A job that waited for the lock in vain (POLL_S at most) tries
+    again as one that lacked a slot does, without another look. So no job holds the lock while it waits, and none
+    checks memory under it but to be admitted."""
     me = {'satq_pid': os.getpid(), 'lane': a.lane, 'since': state['since'], 'since_up': since_up, 'mem_gb': a.mem_gb,
           'reserve_gb': a.reserve_gb, 'slots': a.slots, 'aging_s': a.aging_s}
     mine = (since_up, me['satq_pid'])
@@ -564,9 +566,12 @@ def admit(a, info, state, deadline, since_up):
             if now_why == 'late':
                 return None, now_why
             if now_why == 'busy':
+                # the lock stayed busy for a while: try again at once, going straight for the lock while one of its
+                # slots is free, as a job that lacked a slot does. Its look found room already: looking again before
+                # every try (vm_stat, ps) would only load the machine while something holds the lock up
                 why = detail or why
-                q['next_mem'] = 0.0
-                continue                                # the lock stayed busy for a while: try again at once
+                q['lacks'], q['kept'], q['next_mem'] = 'slot', None, 0.0
+                continue
             why = now_why
             lacks = detail['lacks'] if why == 'first' else why
             q['lacks'] = 'kept' if why == 'first' and lacks == 'slot' else lacks
