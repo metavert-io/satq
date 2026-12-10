@@ -145,6 +145,27 @@ open(ready, 'w').close()
 time.sleep(120)
 '''
 
+# a vm_stat (for SATQ_VM_STAT) that reports a fixed amount of free memory and logs each call: its time, and "held" if
+# satq-admit.lock was held (by satq: an exclusive lock) at that moment, else "free"
+SPY_VM_STAT = r'''#!%(py)s -I
+import errno, fcntl, time
+held = 'free'
+with open(%(lock)r, 'a+') as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as e:
+        if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+            raise
+        held = 'held'
+with open(%(log)r, 'a') as g:
+    fcntl.flock(g, fcntl.LOCK_EX)
+    g.write('%%.3f %%s\n' %% (time.time(), held))
+print('Mach Virtual Memory Statistics: (page size of 16384 bytes)')
+print('Pages free: %(pages)d.')
+print('Pages inactive: 0.')
+print('Pages speculative: 0.')
+'''
+
 DUMMY_PROTECTED = [PY, '-c', 'import time; time.sleep(120)', MARKER]    # a harmless "protected" process
 
 
@@ -253,12 +274,35 @@ def counted(st):
     return [s['satq_pid'] for s in st['slots'] if s['busy']] + [w['satq_pid'] for w in st['waiting']]
 
 
+def file_vm_stat(d, memf):
+    """A vm_stat that reports as many GB free as the file memf says (a whole number), read at every call."""
+    p = write(d, 'vm_stat.sh', '#!/bin/sh\ngb=$(cat %s)\necho "Mach Virtual Memory Statistics: (page size of 16384 '
+                               'bytes)"\necho "Pages free: $((gb * 65536))."\necho "Pages inactive: 0."\n'
+                               'echo "Pages speculative: 0."\n' % shlex.quote(memf))
+    os.chmod(p, 0o755)
+    return p
+
+
+def spy_vm_stat(d, gb, lock, log):
+    """A vm_stat that reports `gb` GB free and logs, at each call, whether satq-admit.lock (`lock`) was held."""
+    p = write(d, 'vm_stat.py', SPY_VM_STAT % {'py': PY, 'lock': lock, 'log': log, 'pages': int(gb * 2 ** 30 / 16384)})
+    os.chmod(p, 0o755)
+    return p
+
+
 def phase(d, pid):
     """The phase a satq's run file shows (None if it has none)."""
     try:
         return json.loads(read(os.path.join(d, 'run', 'satq-%d.json' % pid))).get('phase')
     except (OSError, ValueError):
         return None
+
+
+def ticket_of(d, pid):
+    """The path of a waiting satq's ticket, once it has one."""
+    p = os.path.join(d, 'locks', 'satq-wait-%d' % pid)
+    wait_file(p)
+    return p
 
 
 class TestSatq(unittest.TestCase):
@@ -582,6 +626,171 @@ class TestSatq(unittest.TestCase):
         wait_file(ready)
         return p
 
+    def test_a_newer_job_takes_a_slot_the_first_job_cannot_use(self):
+        # 3 slots, 10 GB free (fake). W (a stand-in, 9 GB, --slots 1) goes first and has slot 0 free. A newer job N
+        # (1 GB, --slots 3) leaves W its memory and takes slot 1 or 2: it neither takes slot 0 nor holds back for W
+        # (it would give up at --admit-timeout 5)
+        d, env = home('slot-choice')
+        env['SATQ_VM_STAT'] = fake_vm_stat(d, 10)
+        self.ticket(d, mem_gb=9, reserve_gb=0, slots=1, aging_s=0, waited=30)
+        r = tool(env, SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 5, '--slots', 3, '--lane', 't-choice',
+                 '--mem-gb', 1, '--cap', 10, '--', '/usr/bin/true')
+        print('    W (--slots 1) goes first with slot 0 free; N (--slots 3): rc %d, slot %s' % (
+            r.returncode, tsv(d)[-1]['slot']), file=sys.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(tsv(d)[-1]['slot'], ('1', '2'))
+
+    def test_a_job_that_left_its_slot_to_the_first_job_takes_one_freed_later(self):
+        # 2 slots, 10 GB free (fake). R (0 GB) runs 4 s in one slot; W (a stand-in, 9 GB, --slots 2) goes first. A
+        # newer job N (1 GB, --mem-recheck 40) would take W's only free slot, so it waits; once R has ended there is a
+        # slot for each, and N starts within a poll, not at its next --mem-recheck (it would give up first, at
+        # --admit-timeout 12)
+        d, env = home('slot-freed')
+        env['SATQ_VM_STAT'] = fake_vm_stat(d, 10)
+        tagged, log = write(d, 'tagged.py', TAGGED), os.path.join(d, 'spans.log')
+        base = ['run', '--reserve-gb', 0, '--slots', 2, '--cap', 30, '--lane', 't-freed']
+        r = start(env, SATQ, *base, '--mem-gb', 0, '--', PY, '-I', tagged, log, 'R', 4)
+        poll(lambda: 'R' in spans(log), 10, 0.1)
+        self.ticket(d, mem_gb=9, reserve_gb=0, slots=2, aging_s=0, waited=30)
+        n = start(env, SATQ, *base, '--mem-gb', 1, '--mem-recheck', 40, '--admit-timeout', 12, '--', PY, '-I', tagged,
+                  log, 'N', 0.2)
+        (rc_n, err_n), (rc_r, _) = finish(n, 60), finish(r, 60)
+        sp = spans(log)
+        print('    N left W its only free slot; R ended, N started %s s later' % (
+            '%.1f' % (sp['N'][0] - sp['R'][1]) if 'N' in sp else '-'), file=sys.stderr)
+        self.assertEqual((rc_n, rc_r), (0, 0), err_n)
+        self.assertIn('goes first', err_n)
+        self.assertLess(sp['N'][0] - sp['R'][1], 3.5)
+
+    def test_the_job_others_hold_back_for_checks_at_every_poll(self):
+        # SATQ_AGING_S=0, 10 GB free (fake). R (4 GB) runs 3 s. A (50 GB) can never fit; B (9 GB, --mem-recheck 40)
+        # would fit once R has ended. Newer jobs pass A over and hold back for B, so B goes first: it checks every 2 s
+        # and starts within a poll of R's end, not at its next --mem-recheck (it would give up first, at
+        # --admit-timeout 15)
+        d, env = home('first-filter')
+        env.update(SATQ_VM_STAT=fake_vm_stat(d, 10), SATQ_AGING_S='0')
+        tagged, log = write(d, 'tagged.py', TAGGED), os.path.join(d, 'spans.log')
+        base = ['run', '--reserve-gb', 0, '--slots', 3, '--cap', 30, '--lane', 't-filter']
+        r = start(env, SATQ, *base, '--mem-gb', 4, '--', PY, '-I', tagged, log, 'R', 3)
+        poll(lambda: 'R' in spans(log), 10, 0.1)
+        a = start(env, SATQ, *base, '--mem-gb', 50, '--admit-timeout', 10, '--', '/usr/bin/true')
+        ticket_of(d, a.pid)
+        b = start(env, SATQ, *base, '--mem-gb', 9, '--mem-recheck', 40, '--admit-timeout', 15, '--', PY, '-I', tagged,
+                  log, 'B', 0.2)
+        done = {t: finish(p, 60) for t, p in (('R', r), ('A', a), ('B', b))}
+        sp = spans(log)
+        print('    A (50 GB) never fits; B (9 GB) started %s s after R ended' % (
+            '%.1f' % (sp['B'][0] - sp['R'][1]) if 'B' in sp else '-'), file=sys.stderr)
+        self.assertEqual({t: rc for t, (rc, _) in done.items()}, {'R': 0, 'A': 75, 'B': 0}, done['B'][1])
+        self.assertLess(sp['B'][0] - sp['R'][1], 3.5)
+
+    def test_a_job_that_ages_mid_recheck_checks_at_once(self):
+        # one slot, SATQ_AGING_S=3, memory from a file (fake vm_stat). A (10 GB, --mem-recheck 12, --admit-timeout 8)
+        # finds 5 GB at its first check; from t=1 there are 50 GB. A has waited 3 s at t=3 and goes first, and a newer
+        # job B (from t=4.5) would hold back for it: A checks as soon as it goes first, rather than sleep out its
+        # --mem-recheck (it would give up at t=8, the slot idle all the while)
+        d, env = home('aging-mid')
+        memf = write(d, 'mem_gb', '5')
+        env.update(SATQ_VM_STAT=file_vm_stat(d, memf), SATQ_AGING_S='3')
+        tagged, log = write(d, 'tagged.py', TAGGED), os.path.join(d, 'spans.log')
+        base = ['run', '--reserve-gb', 0, '--slots', 1, '--cap', 30, '--lane', 't-aging-mid']
+        t0 = time.time()
+        a = start(env, SATQ, *base, '--mem-gb', 10, '--mem-recheck', 12, '--admit-timeout', 8, '--', PY, '-I', tagged,
+                  log, 'A', 1)
+        poll(lambda: phase(d, a.pid) == 'waiting for memory', 5, 0.05)
+        time.sleep(max(0.0, t0 + 1 - time.time()))
+        write(d, 'mem_gb', '50')
+        time.sleep(max(0.0, t0 + 4.5 - time.time()))
+        b = start(env, SATQ, *base, '--mem-gb', 1, '--mem-recheck', 0.3, '--admit-timeout', 30, '--', PY, '-I', tagged,
+                  log, 'B', 0.2)
+        (rc_a, err_a), (rc_b, err_b) = finish(a, 60), finish(b, 60)
+        sp = spans(log)
+        print('    A aged at t=3 (memory free from t=1, its next --mem-recheck at t=12): rc %d, started at t=%s' % (
+            rc_a, '%.1f' % (sp['A'][0] - t0) if 'A' in sp else '-'), file=sys.stderr)
+        self.assertEqual((rc_a, rc_b), (0, 0), (err_a, err_b))
+        self.assertLess(sp['A'][0] - t0, 7)
+        self.assertLess(sp['A'][0], sp['B'][0])
+
+    def test_the_next_oldest_job_goes_first_once_the_first_has_started(self):
+        # SATQ_AGING_S=0, 10 GB free (fake). R (4 GB) runs 3 s; A (9 GB) and then B (8 GB, --mem-recheck 40) wait, and A
+        # goes first. A starts when R ends; then B goes first: it checks every 2 s and starts within a poll of A's end,
+        # not at its next --mem-recheck (it would give up first, at --admit-timeout 20)
+        d, env = home('next-first')
+        env.update(SATQ_VM_STAT=fake_vm_stat(d, 10), SATQ_AGING_S='0')
+        tagged, log = write(d, 'tagged.py', TAGGED), os.path.join(d, 'spans.log')
+        base = ['run', '--reserve-gb', 0, '--slots', 3, '--cap', 30, '--lane', 't-next']
+        r = start(env, SATQ, *base, '--mem-gb', 4, '--', PY, '-I', tagged, log, 'R', 3)
+        poll(lambda: 'R' in spans(log), 10, 0.1)
+        a = start(env, SATQ, *base, '--mem-gb', 9, '--admit-timeout', 30, '--', PY, '-I', tagged, log, 'A', 3)
+        ticket_of(d, a.pid)
+        b = start(env, SATQ, *base, '--mem-gb', 8, '--mem-recheck', 40, '--admit-timeout', 20, '--', PY, '-I', tagged,
+                  log, 'B', 0.2)
+        done = {t: finish(p, 60) for t, p in (('R', r), ('A', a), ('B', b))}
+        sp = spans(log)
+        print('    A started %s s after R ended, B %s s after A ended' % (
+            '%.1f' % (sp['A'][0] - sp['R'][1]) if 'A' in sp else '-',
+            '%.1f' % (sp['B'][0] - sp['A'][1]) if 'B' in sp and 'A' in sp else '-'), file=sys.stderr)
+        self.assertEqual({t: rc for t, (rc, _) in done.items()}, {'R': 0, 'A': 0, 'B': 0}, done['B'][1])
+        self.assertLess(sp['A'][0] - sp['R'][1], 3.5)
+        self.assertLess(sp['B'][0] - sp['A'][1], 3.5)
+
+    def test_waiting_jobs_do_not_crowd_the_admission_lock(self):
+        # Waiting jobs take the admission lock only to be admitted, and once to make their ticket. 1: a job waiting for
+        # a slot keeps checking in (touching its ticket) while another process holds the lock for 7 s: it looks for a
+        # free slot without the lock. 2: ten jobs waiting for memory next to a free slot check memory (vm_stat) without
+        # the lock, and less often than --mem-recheck 0.2 asks: with 11 jobs waiting, each about every 11 x 0.25 s
+        d, env = home('crowd')
+        lock, calls = os.path.join(d, 'locks', 'satq-admit.lock'), os.path.join(d, 'vm_stat.log')
+        env['SATQ_VM_STAT'] = spy_vm_stat(d, 10, lock, calls)
+        base = ['run', '--reserve-gb', 0, '--cap', 60, '--lane', 't-crowd', '--admit-timeout', 60]
+        r = start(env, SATQ, *base, '--slots', 1, '--mem-gb', 4, '--', '/bin/sleep', 60)        # holds slot 0
+        poll(lambda: json.loads(tool(env, SATQ, 'status', '--slots', 2, '--json').stdout)['slots'][0].get('job_pid'),
+             10)
+        s = start(env, SATQ, *base, '--slots', 1, '--mem-gb', 0, '--', '/usr/bin/true')
+        tk = ticket_of(d, s.pid)
+        ws = []
+        try:
+            with open(lock, 'a+') as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                m0 = os.stat(tk).st_mtime
+                time.sleep(7)
+                m1 = os.stat(tk).st_mtime
+            ws = [start(env, SATQ, *base, '--slots', 2, '--mem-gb', 8, '--mem-recheck', 0.2, '--', '/usr/bin/true')
+                  for _ in range(10)]
+            for w in ws:
+                ticket_of(d, w.pid)
+            time.sleep(1)
+            t0 = time.time()
+            time.sleep(5)
+            t1 = time.time()
+            seen = [h for t, h in (line.split() for line in read(calls).splitlines()) if t0 <= float(t) < t1]
+        finally:
+            for p in [s, r] + ws:
+                p.send_signal(signal.SIGTERM)
+            for p in [s, r] + ws:
+                finish(p, 60)
+        print('    slot waiter touched its ticket %.1f s on during a 7 s hold of the lock; 10 memory waiters: %d '
+              'checks in 5 s, %d of them under the lock' % (m1 - m0, len(seen), seen.count('held')), file=sys.stderr)
+        self.assertGreaterEqual(m1 - m0, 4)
+        self.assertTrue(seen)
+        self.assertEqual(seen.count('held'), 0)
+        self.assertLessEqual(len(seen), 24)
+
+    def test_a_freed_slot_brings_one_memory_check_not_a_crowd(self):
+        # twelve 1-second jobs started together share 2 slots. Each time a slot frees, the jobs waiting for one race for
+        # it under the admission lock, and only the first to get the lock checks memory (vm_stat); the others find the
+        # slot taken at a glance. About one memory check per job, not one per waiting job each time a slot frees
+        d, env = home('race')
+        lock, calls = os.path.join(d, 'locks', 'satq-admit.lock'), os.path.join(d, 'vm_stat.log')
+        env['SATQ_VM_STAT'] = spy_vm_stat(d, 10, lock, calls)
+        jobs = [start(env, SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 90, '--slots', 2, '--lane', 't-race',
+                      '--mem-gb', 0.1, '--cap', 30, '--', '/bin/sleep', 1) for _ in range(12)]
+        done = [finish(j, 120) for j in jobs]
+        n = len(read(calls).splitlines())
+        print('    12 jobs started together on 2 slots: %d memory checks' % n, file=sys.stderr)
+        self.assertEqual([rc for rc, _ in done], [0] * 12, [err for _, err in done])
+        self.assertLessEqual(n, 16)
+
     def test_a_check_that_ends_past_the_timeout_says_so(self):
         # a check that finds a slot and memory but ends after --admit-timeout does not admit the job (exit 75), and satq
         # says so, not what an earlier check lacked: vm_stat reports 1 GB, then (after the first check) takes 3 s to
@@ -646,7 +855,8 @@ class TestSatq(unittest.TestCase):
         # how long a job has waited, and which of two jobs came first, are measured on the uptime clock, which never
         # steps, not on UTC times. W (a stand-in, 9 GB, --slots 1, SATQ_AGING_S 600) and a newer job N (1 GB) that would
         # take W's only slot: N holds back exactly when W has really waited 600 s and still checks in
-        cases = [('the clock stepped an hour ahead since W came; W has waited 1 s', dict(waited=1, step=3600), False, 0),
+        cases = [('the clock stepped an hour ahead since W came; W has waited 1 s', dict(waited=1, step=3600),
+                  False, 0),
                  ('the clock stepped an hour back since W came; W has waited 700 s', dict(waited=700, step=-3600),
                   False, 75),
                  ('W was stopped just after the clock stepped back an hour', dict(waited=700), True, 0)]
