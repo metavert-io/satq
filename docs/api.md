@@ -31,9 +31,11 @@ the heartbeat file.
 
 **What `satq run` does, in terms of the functions below.** `main` checks the platform and settings
 (`proctree.setup_error`, `default_slots`) and calls `cmd_run`, which refuses protected programs
-(`protected_command`), creates the state folders (`proctree.ensure_home`), waits for a slot (`take_slot`) and for
-memory (`admit`, which reads `vm_available_gb` and `growth_gb` under `admit_lock`), then starts the job in a new
-session with the slot's file descriptor passed on (`subprocess.Popen(..., start_new_session=True, pass_fds=...)`).
+(`protected_command`), creates the state folders (`proctree.ensure_home`), waits for a slot and for memory together
+(`admit`: every 2 seconds, under `admit_lock`, it takes a free slot with `try_slot`, checks `vm_available_gb` against
+what the admitted jobs may still grow into (`promised`) and the jobs that go first (`tickets`, `goes_first`), and
+either records the admission in the slot file or gives the slot back), then starts the job in a new session with
+the slot's file descriptor passed on (`subprocess.Popen(..., start_new_session=True, pass_fds=...)`).
 It registers the job (`proctree.registry_add`), waits for it with kqueue, and samples its tree (`sample`, which
 calls `proctree.snapshot` and records new processes with `proctree.seen_update`). At the cap, or when the job
 exits and leaves processes behind, it stops the tree with `proctree.kill_tree`. It then reaps the job with
@@ -57,6 +59,11 @@ The command `satq run | status | log`. Constants:
 | `SAT_SOLVERS`, `WRAPPERS` | sets of program names | programs whose exit codes 10, 20 and 0 mean SAT, UNSAT and unknown; wrappers looked through to find the program (`nice`, `env`, `timeout`, ...) |
 | `SAMPLE_FAST_S`, `FAST_FOR_S`, `SAMPLE_S` | 1, 10, 5 | sample the job's tree every second for the first 10 seconds, then every 5 seconds |
 | `ABORT_GRACE_S` | 10 | the most grace a job gets once satq itself has been asked to stop |
+| `POLL_S` | 2 | how often a waiting satq looks for a free slot |
+| `AGING_S` | 600 | the default `SATQ_AGING_S`: a job that has waited this long goes first |
+| `CHECKIN_S` | 60 | a waiting satq that has not checked for this long does not go first (it may be stopped) |
+| `STATUS_LOCK_S` | 15 | how long `satq status` waits for the admission lock before it reads without it |
+| `VM_STAT` | `SATQ_VM_STAT`, else `/usr/bin/vm_stat` | the `vm_stat` program (the override is for tests only) |
 
 Functions:
 
@@ -71,10 +78,13 @@ Functions:
 | `slot_path(k)`, `slot_numbers()` | the lock file of slot k; the slot numbers that exist in the lock folder |
 | `read_slot(f)`, `write_slot(f, info)` | read or rewrite the JSON details a slot's holder keeps in its lock file |
 | `slot_state(k)` | None if slot k is free, else its holder's details |
-| `admit_lock(timeout)` | the admission lock, held while memory is checked and while a slot file is rewritten |
-| `take_slot(n, deadline)` | waits for one of slots 0 to n-1 (an exclusive `flock`, tried every 2 seconds); returns `(k, open file)` or None at the deadline |
-| `growth_gb(procs, skip_slot)` | what the admitted jobs may still grow into: each one's `--mem-gb` minus the resident memory of its process group |
-| `admit(k, f, info, mem_gb, reserve_gb, deadline, recheck)` | waits until memory allows the job, then records the admission in the slot file, under the admission lock |
+| `admit_lock(timeout)` | the admission lock, held while a waiting job takes a slot and checks memory, while a slot file is rewritten and while `satq status` reads the slots |
+| `try_slot(n)` | takes a free slot among 0 to n-1 (a non-blocking `flock`); returns `(k, open file)` or None if all are taken |
+| `promised(infos, procs)` | `(growth, held)` over the admitted jobs among some slot details: what they may still grow into (each one's `--mem-gb` minus the resident memory of its process group) and what they hold now |
+| `ticket_take(me)`, `ticket_drop(f)` | this satq's ticket while it waits, `satq-wait-<pid>` in the lock folder: what it waits for and since when, kept locked |
+| `tickets()` | under the admission lock: what the other waiting satq processes wait for, from their tickets; removes the tickets of satq processes that have died |
+| `goes_first(w, now)` | whether a waiting job goes first now (it has waited longer than its `SATQ_AGING_S` and its satq is still checking), with what it needs |
+| `admit(a, info, state, deadline)` | waits, holding no slot, until a slot is free and memory allows the job; then takes the slot and records the admission in the slot file, in one hold of the admission lock. Returns `((k, open file), 'ok')`, or `(None, why)` at the deadline |
 | `run_file()`, `set_phase(info, phase)`, `tidy_run_dir()` | the `run/satq-<pid>.json` file that tells `satq status` what this satq is waiting for; removes those of dead satq processes |
 | `protected_command(cmd)` | whether satq refuses to run a command, because it could not stop it at the cap |
 | `cmd_run(a)` | `satq run`: the whole sequence described above. Its inner functions `collect` (the job's tree in a snapshot), `sample`, `publish` and `finish` (the log row) share the job's state |

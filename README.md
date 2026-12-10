@@ -67,8 +67,11 @@ everything it started at the cap, and logs one line about it.
   if satq itself is killed.
 - **A memory gate.** A job starts only when free + inactive + speculative memory (from `vm_stat`), minus what the
   jobs already running may still grow into (their `--mem-gb` minus their current resident memory), is at least its
-  `--mem-gb` plus a reserve (4 GB). Checking and admitting happen under one lock, so two jobs never count the same
-  free memory.
+  `--mem-gb` plus a reserve (4 GB). A job waits for a slot and for memory together and holds no slot while it waits,
+  so a big job waiting for memory never keeps a smaller one from a free slot. Taking the slot, checking memory and
+  admitting happen under one lock, so two jobs never count the same free memory.
+- **Big jobs are not starved.** A job that has waited longer than 10 minutes (`SATQ_AGING_S`) goes first: jobs that
+  came after it start only if they leave it a free slot and its memory.
 - **A hard wall-clock cap on the whole tree.** At `--cap` seconds satq sends SIGTERM (and SIGCONT, so a stopped
   process acts on it) to the job's process group and to every descendant it has found, including processes that
   moved to a new session or group; after `--grace` seconds (30), SIGKILL to whatever is left. Processes a job
@@ -102,6 +105,9 @@ everything it started at the cap, and logs one line about it.
   to start (`open -a`, `launchctl`, requests to a server) is not a descendant of the job.
 - **Memory is gated, not enforced.** satq admits jobs by memory but does not stop a job that grows past its
   `--mem-gb`; macOS has nothing like Linux's cgroups to cap a job's memory. Estimate high.
+- **A job that goes first can leave slots idle.** Once a job has waited 10 minutes, newer jobs start only if they
+  leave it room; if it does not fit yet, nothing newer starts until enough of the running jobs have ended, which can
+  take as long as their caps. `SATQ_AGING_S` sets the 10 minutes (see the [design note](docs/design-1.1.md)).
 - **Slots are cooperative, and per user.** Only jobs started through satq take slots, and by default each macOS
   user has slots of their own (the lock folder is in the user's home folder). Other programs, and other users' jobs,
   still use CPU and memory: the memory gate sees what they use, the slot count does not.
@@ -133,7 +139,7 @@ git clone https://github.com/metavert-io/satq.git ~/.local/share/satq
 mkdir -p ~/.local/bin
 ln -s ~/.local/share/satq/satq ~/.local/share/satq/lanereg ~/.local/bin/
 export PATH="$HOME/.local/bin:$PATH"     # if ~/.local/bin is not on your PATH yet (add this line to ~/.zshenv too)
-satq --version                           # satq 1.0.0
+satq --version                           # satq 1.1.0
 ```
 
 Every zsh reads `~/.zshenv`, including the non-interactive shells that agents and `ssh host command` start, which
@@ -186,8 +192,8 @@ memory: 23.0 GB available (free+inactive+speculative), 0.2 GB of it promised to 
   waiting  satq 33885  lane demo  waiting for a slot  mem 0.1 GB  since 2026-12-09T19:20:12.233Z  /bin/sleep 4
 ```
 
-On a busy Mac the jobs may still be starting when `satq status` looks: a slot then shows `job -`, and its satq is
-also listed as `waiting for memory` while it passes the memory gate.
+On a busy Mac a job may still be starting when `satq status` looks: its slot then shows `job -`. Each job is counted
+once, in a slot or as waiting: a waiting job holds no slot.
 
 What happened:
 
@@ -306,9 +312,12 @@ block like this in `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` is enough:
 
 - **Slots are lock files.** A slot is an exclusive `flock` on `satq-slot<k>` in the lock folder. The job is started
   with that file still open, so the kernel frees the slot only when the job's main process exits.
-- **Admission happens under one more lock.** satq reads `vm_stat`, lists the processes once, subtracts what the
-  admitted jobs may still grow into and records its own admission before it lets go, so two jobs never count the
-  same free memory.
+- **A waiting job holds no slot.** Every 2 seconds it takes one more lock, the admission lock, and if a slot is free
+  it checks memory while it holds both: it reads `vm_stat`, lists the processes once (if a job has started),
+  subtracts what the admitted jobs may still grow into and records its admission before it lets go, so two jobs
+  never count the same free memory. If memory does not allow the job, it gives the slot back.
+- **Waiting jobs know about each other** through a small ticket file each, so the one that has waited longest can go
+  first.
 - **The tree is followed by sampling.** The job runs in its own session and process group. satq waits for it with
   kqueue and samples the process table with `ps`, remembering every process of the job's tree by pid and start
   time, so a process that leaves the group is still found through its parent links.
@@ -345,6 +354,7 @@ solvers (`cadical`, `kissat`, `minisat`, `glucose` and others) the log records e
 | `SATQ_LOCKS` | `$SATQ_HOME/locks` | slot locks: every satq that uses this folder shares the same slots |
 | `SATQ_SLOTS` | performance cores, else half the logical CPUs | default `--slots` |
 | `SATQ_RESERVE_GB` | 4 | default `--reserve-gb` |
+| `SATQ_AGING_S` | 600 | seconds a job may wait before it goes first (newer jobs then leave it a slot and its memory) |
 | `SATQ_PROTECT` | none | a regular expression: matching command lines are protected too |
 
 Everything else (every option, the log columns, the JSON fields, how a job's tree is defined, the files, the full
@@ -389,7 +399,7 @@ the measurements.
 | [`solve_until.py`](solve_until.py) | a wall-clock limit for PySAT solves; one file, usable on its own |
 | [`examples/`](examples) | runnable examples: `quickstart.sh`, `stale_jobs.sh`, `php_until.py` (PySAT) and `php_cnf.py` (a test formula) |
 | [`tests/`](tests) | `test_satq_lanereg.py` (toy jobs, no solver needed) and `test_solve_until.py` (a stand-in solver; PySAT's solvers when installed) |
-| [`docs/`](docs) | the guide, worked examples, the command reference, the code reference and solve_until's documentation |
+| [`docs/`](docs) | the guide, worked examples, the command reference, the code reference, solve_until's documentation and the 1.1 design note |
 | [`.github/workflows/test.yml`](.github/workflows/test.yml) | CI: the tests and examples on macOS with three versions of Python |
 | [`scripts/check-public.sh`](scripts/check-public.sh) | the maintainers' check before publishing (personal data and secrets in files and history); not needed to use satq |
 | [`CHANGELOG.md`](CHANGELOG.md), [`CONTRIBUTING.md`](CONTRIBUTING.md) | what changed in each version; how to contribute |
@@ -405,6 +415,8 @@ the measurements.
   protected process, and how it works.
 - [docs/api.md](docs/api.md): the code, module by module, and how the pieces fit together.
 - [docs/solve_until.md](docs/solve_until.md): the solve_until API, heartbeats, accuracy and tested solvers.
+- [docs/design-1.1.md](docs/design-1.1.md): why a waiting job holds no slot, how admission stays one step, and how
+  a big job that has waited long goes first.
 
 ## Tests
 
@@ -457,7 +469,7 @@ repository" button formats them. In BibTeX:
   title   = {satq: a machine-wide job queue for solver runs on macOS},
   year    = {2026},
   month   = dec,
-  version = {1.0.0},
+  version = {1.1.0},
   doi     = {10.5281/zenodo.25028345},
   url     = {https://github.com/metavert-io/satq}
 }
