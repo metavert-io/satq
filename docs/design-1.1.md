@@ -59,8 +59,8 @@ A crowd of waiting jobs does not crowd the admission lock:
   times a second at most, and jobs started together drift apart. The job that goes first still checks every 2
   seconds.
 
-So running jobs publish their process id in their slot files (a write under the lock) without waiting, and
-`satq status` gets the lock at once.
+So the lock is held only for admissions, tickets and quick writes: running jobs publish their process id in their
+slot files (a write under the lock) without waiting long, and `satq status` gets the lock in a moment.
 
 ## Big jobs are not starved: aging
 

@@ -261,8 +261,8 @@ a listing, and so without the protection check; that group holds only processes 
   takes a free slot (an exclusive `flock`) and writes its admission into the slot file before it releases the lock.
   Two jobs therefore never count the same free memory, and a waiting job never holds a slot. A job waiting for
   memory goes through the same steps without the lock, taking nothing, and takes the lock only when that look finds
-  room; a job waiting for a slot takes it as soon as it sees one free, so the first to get the lock takes the slot
-  and the others find it taken at a glance. Looks at slots use a shared `flock`, let go at once; a job waits at most
+  room; a job waiting for a slot takes the lock as soon as it sees one free, so the first to get the lock takes the
+  slot and the others find it taken at a glance. Looks at slots use a shared `flock`, let go at once; a job waits at most
   2 seconds for the lock and gives `vm_stat` and `ps` at most 10 seconds each. Its memory checks come every
   `--mem-recheck` seconds, or every 0.25 seconds times the number of jobs waiting if that is longer, plus up to a
   tenth at random. satq 1.0 checks memory and records admissions under the same lock, in the same slot-file format,
@@ -271,8 +271,9 @@ a listing, and so without the protection check; that group holds only processes 
   and kept locked while the satq waits, so a dead satq's ticket is recognised by its free lock). A job that has
   waited longer than `SATQ_AGING_S` goes first: newer jobs are admitted only if they leave it a free slot and its
   memory, taking a slot it cannot use when they have the choice. Only the oldest such job goes first, it checks
-  every 2 seconds, it loses its turn if its satq has not checked for 60 seconds (stopped with Ctrl-Z, say), and it
-  gets no turn if it would not fit even once the running satq jobs have ended. A job works out whether it goes first
+  every 2 seconds, it loses its turn if its satq has not checked for 60 seconds (stopped with Ctrl-Z, say) or its
+  ticket is dated more than 5 seconds ahead (the clock was set back since), and it gets no turn if it would not fit
+  even once the running satq jobs have ended. A job works out whether it goes first
   as the newer jobs do, at each memory check, as soon as it has waited `SATQ_AGING_S` and when an older job that went
   first has started or gone; a newer job that held back tries again as soon as another slot is free or that job has
   gone. Waiting time is measured on the uptime clock (`CLOCK_UPTIME_RAW`), which no change of the date moves. While
