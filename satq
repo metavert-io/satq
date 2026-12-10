@@ -342,7 +342,8 @@ def admit(a, info, state, deadline):
     """Wait, holding no slot, until a slot is free and memory allows the job; then take the slot and record the
     admission in its file, in one hold of the admission lock. Returns ((k, slot file), 'ok'), or (None, why) once the
     deadline has passed, why being what the last try lacked: 'slot', 'memory' or 'first' (a job that has waited
-    longer goes first). The first try is always made; none is made after the deadline."""
+    longer goes first), or 'late' (it found a slot and memory, but its checks ended after the deadline). The first
+    try is always made; none is made after the deadline."""
     me = {'satq_pid': os.getpid(), 'lane': a.lane, 'since': state['since'], 'mem_gb': a.mem_gb,
           'reserve_gb': a.reserve_gb, 'slots': a.slots, 'aging_s': a.aging_s}
     mine = (pt.utc_epoch(me['since']), me['satq_pid'])
@@ -433,7 +434,7 @@ def admit(a, info, state, deadline):
             finally:
                 lk.close()
             if now_why == 'late':
-                return None, why
+                return None, 'late'
             why = now_why
             lacks = detail[2] if why == 'first' else why
             phase = 'waiting for memory' if lacks == 'memory' else 'waiting for a slot'
@@ -566,6 +567,9 @@ def cmd_run(a):
             elif why == 'first':
                 say('not admitted within --admit-timeout %gs: a job that has waited longer goes first'
                     % a.admit_timeout)
+            elif why == 'late':
+                say('not admitted within --admit-timeout %gs: a free slot and enough memory were found too late to '
+                    'start the job' % a.admit_timeout)
             else:
                 say('memory did not allow %.1f GB (+ %.1f GB reserve) within --admit-timeout %gs'
                     % (a.mem_gb, a.reserve_gb, a.admit_timeout))

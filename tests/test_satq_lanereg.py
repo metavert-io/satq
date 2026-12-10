@@ -228,6 +228,14 @@ def counted(st):
     return [s['satq_pid'] for s in st['slots'] if s['busy']] + [w['satq_pid'] for w in st['waiting']]
 
 
+def phase(d, pid):
+    """The phase a satq's run file shows (None if it has none)."""
+    try:
+        return json.loads(read(os.path.join(d, 'run', 'satq-%d.json' % pid))).get('phase')
+    except (OSError, ValueError):
+        return None
+
+
 class TestSatq(unittest.TestCase):
     def test_slot_limit_3_slots_5_jobs(self):
         d, env = home('slots')
@@ -539,6 +547,29 @@ class TestSatq(unittest.TestCase):
             self.assertEqual(len(counted(s)), len(set(counted(s))), s)
             self.assertNotIn(old.pid, [w['satq_pid'] for w in s['waiting']])
         self.assertRegex(text, r'slot 0  busy  lane t-old .* waiting for memory')
+
+    def test_a_check_that_ends_past_the_timeout_says_so(self):
+        # a check that finds a slot and memory but ends after --admit-timeout does not admit the job (exit 75), and satq
+        # says so, not what an earlier check lacked: vm_stat reports 1 GB, then (after the first check) takes 3 s to
+        # report 50 GB, past --admit-timeout 2
+        d, env = home('late')
+        flag = os.path.join(d, 'plenty')
+        vm = write(d, 'vm_stat.sh', '#!/bin/sh\nif [ -e %s ]; then sleep 3; gb=50; else gb=1; fi\n'
+                                    'echo "Mach Virtual Memory Statistics: (page size of 16384 bytes)"\n'
+                                    'echo "Pages free: $((gb * 65536))."\necho "Pages inactive: 0."\n'
+                                    'echo "Pages speculative: 0."\n' % shlex.quote(flag))
+        os.chmod(vm, 0o755)
+        env['SATQ_VM_STAT'] = vm
+        job = start(env, SATQ, 'run', '--reserve-gb', 0, '--admit-timeout', 2, '--mem-recheck', 0.3, '--lane', 't-late',
+                    '--mem-gb', 4, '--cap', 30, '--', '/usr/bin/true')
+        poll(lambda: phase(d, job.pid) == 'waiting for memory', 5, 0.05)
+        open(flag, 'w').close()
+        rc, err = finish(job, 60)
+        print('    a check ended past --admit-timeout: rc %d; %s' % (rc, one_line(err)), file=sys.stderr)
+        self.assertEqual(rc, 75)
+        self.assertIn('found too late', err)
+        self.assertNotIn('memory did not allow', err)
+        self.assertEqual(tsv(d)[-1]['status'], 'admit-timeout')
 
     def test_status_answers_while_the_admission_lock_is_busy(self):
         # satq status waits only briefly for the admission lock (an admission holds it for a moment), then reads
