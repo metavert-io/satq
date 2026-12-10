@@ -104,7 +104,8 @@ GB = 1024.0 ** 3
 POLL_S = 2.0            # a waiting satq looks for a free slot this often
 AGING_S = 600.0         # default SATQ_AGING_S: a job that has waited this long goes first
 CHECKIN_S = 60.0        # a waiting satq that has not checked for this long does not go first (it may be stopped)
-STATUS_LOCK_S = 15.0    # satq status waits this long for the admission lock, then reads without it
+STATUS_LOCK_S = 2.0     # satq status waits this long for the admission lock (an admission holds it for a moment),
+                        # then reads without it
 VM_STAT = os.environ.get('SATQ_VM_STAT') or '/usr/bin/vm_stat'      # for tests only: one that reports fixed memory
 
 
@@ -786,8 +787,6 @@ def cmd_run(a):
 # ---- status / log ------------------------------------------------------------------------------------------------
 
 def cmd_status(a):
-    procs = pt.snapshot()
-    avail = vm_available_gb()
     lk = None
     if os.path.isdir(pt.LOCKS):
         try:
@@ -795,35 +794,39 @@ def cmd_status(a):
         except OSError:
             lk = None
     try:
-        slots = []
+        slots, runs = [], []
         for k in sorted(set(range(a.slots)) | set(slot_numbers())):
             info = slot_state(k)
             s = {'slot': k, 'busy': info is not None}
-            if info is not None:
-                job = info.get('job_pid')
-                s.update(info)
-                if job:
-                    s['job_alive'] = pt.same(procs, job, info.get('job_lstart'))
-                    s['rss_gb'] = round(sum(p.rss_kb for p in procs.values() if p.pgid == job and not p.zombie)
-                                        / 1024.0 ** 2, 2)
-                sp = info.get('satq_pid')
-                s['satq_alive'] = bool(sp) and sp in procs and not procs[sp].zombie
+            s.update(info or {})
             slots.append(s)
-        holders = {s.get('satq_pid') for s in slots if s['busy']}
-        waiting = []
         for p in sorted(glob.glob(os.path.join(RUN, 'satq-*.json'))):
             try:
                 with open(p) as f:
-                    w = json.load(f)
+                    runs.append(json.load(f))
             except (OSError, ValueError):
                 continue
-            # a satq that holds a slot is counted there only (a satq 1.0 holds one while it waits for memory)
-            if w.get('phase', '').startswith('waiting') and w.get('satq_pid') in procs \
-                    and w.get('satq_pid') not in holders:
-                waiting.append(w)
     finally:
         if lk is not None:
             lk.close()
+    # the processes are listed after the slots have been read, so a job admitted while status waited for the lock is
+    # among them; memory is read with them
+    procs = pt.snapshot()
+    avail = vm_available_gb()
+    for s in slots:
+        if not s['busy']:
+            continue
+        job = s.get('job_pid')
+        if job:
+            s['job_alive'] = pt.same(procs, job, s.get('job_lstart'))
+            s['rss_gb'] = round(sum(p.rss_kb for p in procs.values() if p.pgid == job and not p.zombie) / 1024.0 ** 2,
+                                2)
+        sp = s.get('satq_pid')
+        s['satq_alive'] = bool(sp) and sp in procs and not procs[sp].zombie
+    holders = {s.get('satq_pid') for s in slots if s['busy']}
+    # a satq that holds a slot is counted there only (a satq 1.0 holds one while it waits for memory)
+    waiting = [w for w in runs if w.get('phase', '').startswith('waiting') and w.get('satq_pid') in procs
+               and w.get('satq_pid') not in holders]
     grow = promised([s for s in slots if s['busy']], procs)[0]
     out = {'utc': pt.utc(), 'locks': pt.LOCKS, 'slots': slots, 'busy': sum(s['busy'] for s in slots),
            'waiting': waiting, 'available_gb': None if avail is None else round(avail, 1),

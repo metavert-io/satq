@@ -11,6 +11,7 @@ this file:
     /usr/bin/python3 -I tests/test_satq_lanereg.py -v        # macOS's own Python 3.9
 OUT: $SATQ_TEST_OUT, else a new temporary folder. macOS only.
 """
+import fcntl
 import json
 import os
 import shlex
@@ -98,6 +99,23 @@ f.seek(0); f.truncate(); f.write(json.dumps(info)); f.flush()
 os.makedirs(os.path.dirname(run), exist_ok=True)
 with open(run % os.getpid(), 'w') as g:
     json.dump(dict(info, slot=0, phase='waiting for memory'), g)
+open(ready, 'w').close()
+time.sleep(120)
+'''
+
+# stands in for a satq admitted while satq status waits for the admission lock: it takes a slot and records an
+# admitted job that has started, itself (the leader of its own process group). usage: ADMITTED SLOT_FILE READY_FILE
+ADMITTED = r'''
+import fcntl, json, os, subprocess, sys, time
+slot, ready = sys.argv[1:3]
+lstart = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(os.getpid())], stdout=subprocess.PIPE,
+                        universal_newlines=True, env=dict(os.environ, LC_ALL='C', LANG='C')).stdout
+f = open(slot, 'a+')
+fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+t = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())
+info = {'satq_pid': os.getpid(), 'lane': 't-new', 'mem_gb': 1, 'cap_s': 60, 'since': t, 'cmd': 'new', 'admitted_utc': t,
+        'avail_gb': 10, 'promised_gb': 0, 'job_pid': os.getpid(), 'job_lstart': ' '.join(lstart.split())}
+f.seek(0); f.truncate(); f.write(json.dumps(info)); f.flush()
 open(ready, 'w').close()
 time.sleep(120)
 '''
@@ -521,6 +539,43 @@ class TestSatq(unittest.TestCase):
             self.assertEqual(len(counted(s)), len(set(counted(s))), s)
             self.assertNotIn(old.pid, [w['satq_pid'] for w in s['waiting']])
         self.assertRegex(text, r'slot 0  busy  lane t-old .* waiting for memory')
+
+    def test_status_answers_while_the_admission_lock_is_busy(self):
+        # satq status waits only briefly for the admission lock (an admission holds it for a moment), then reads
+        # without it: a caller polling satq status with a short timeout gets its answer
+        d, env = home('status-lock')
+        with open(os.path.join(d, 'locks', 'satq-admit.lock'), 'a+') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            t = time.time()
+            r = tool(env, SATQ, 'status', '--slots', 2, '--json', timeout=60)
+            took = time.time() - t
+        print('    satq status with the admission lock held elsewhere: answered in %.1fs' % took, file=sys.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([s['busy'] for s in json.loads(r.stdout)['slots']], [False, False])
+        self.assertLess(took, 5)
+
+    def test_status_lists_processes_after_reading_the_slots(self):
+        # a job admitted while satq status waits for the admission lock is shown alive, with its memory: status lists
+        # the processes after it has read the slots, not before (it would then call the new job and its satq dead)
+        for trial in range(3):
+            d, env = home('status-order-%d' % trial)
+            ready = os.path.join(d, 'new.ready')
+            with open(os.path.join(d, 'locks', 'satq-admit.lock'), 'a+') as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                st = start(env, SATQ, 'status', '--slots', 1, '--json')
+                time.sleep(0.8)         # status has started and waits for the lock
+                new = subprocess.Popen([PY, '-I', '-c', ADMITTED, os.path.join(d, 'locks', 'satq-slot0'), ready],
+                                       start_new_session=True)
+                self.addCleanup(lambda p=new: (p.kill(), p.wait()))
+                wait_file(ready, 5)
+            s0 = json.loads(st.communicate(timeout=60)[0])['slots'][0]
+            if s0['busy']:              # else status read the slots before the stand-in had taken one: try again
+                break
+        print('    admitted while status waited: %s' % {k: s0.get(k) for k in ('busy', 'satq_alive', 'job_alive',
+                                                                             'rss_gb')}, file=sys.stderr)
+        self.assertTrue(s0['busy'])
+        self.assertEqual((s0['satq_pid'], s0['satq_alive'], s0['job_alive']), (new.pid, True, True))
+        self.assertGreater(s0['rss_gb'], 0)
 
     def test_sigterm_to_satq_stops_the_job(self):
         d, env = home('abort')
