@@ -13,28 +13,54 @@ both as a busy slot and as a waiting job.
 
 ## A waiting job holds no slot
 
-A job now takes its slot and its memory in one step. While it waits it holds no slot: every 2 seconds it takes
-`satq-admit.lock` and tries the slots; if one is free and a memory check is due (at most every `--mem-recheck`
-seconds), it checks memory while it holds both. Admitted, it keeps the slot; otherwise it lets the slot go before it
-releases the lock. A slot is therefore held only by an admitted job, apart from the instant of a check, which no one
-else sees: they read the slots under the same lock.
+A job now takes its slot and its memory in one step. While it waits it holds no slot, nor the admission lock: every
+2 seconds it looks at the slots among its `--slots`, and when a memory check is due (every `--mem-recheck` seconds;
+see [Looking without the lock](#looking-without-the-lock)) it reads memory and the other waiting jobs too. It takes
+`satq-admit.lock` only to be admitted, and checks again under it; that check admits it, and it keeps the slot. A
+slot is therefore held only by an admitted job.
 
 ## Admission is one step under satq-admit.lock
 
-In one hold of the lock, a waiting satq:
+A waiting satq takes the lock at its first try, when it sees a free slot after waiting for one, and when a look
+without the lock has found room. In one hold of the lock, it:
 
-1. takes a free slot (a non-blocking `flock`);
+1. reads the slot files: which of its slots are free, and the admissions recorded in the others;
 2. reads `vm_stat` and, if memory might allow the job and a job has started in another slot, takes one `ps`
    listing;
 3. adds up what the admitted jobs may still grow into, from their slot files: each job's `--mem-gb`, in full until it
    has started, then minus the resident memory of its process group;
-4. applies the aging rule below;
-5. writes its admission (`admitted_utc` and its `mem_gb`) into the slot file, or lets the slot go.
+4. applies the aging rule below, which also decides which free slot it may take;
+5. takes that slot (an exclusive `flock`) and writes its admission (`admitted_utc` and its `mem_gb`) into the slot
+   file, or, if the check no longer finds room, takes nothing.
 
 Every admission runs these steps under the same lock, so two jobs never pass the memory check at once: the second
 reads the first one's slot file in step 3 and counts its `--mem-gb` as promised. Two jobs that would each fit alone
 cannot both be admitted on the same free memory. A job's promise lasts as long as its slot is held: until the job's
-main process and its satq have both exited.
+main process and its satq have both exited. The look without the lock goes through the same steps but takes
+nothing; it may be out of date by the time the job has the lock, and the check under the lock decides.
+
+## Looking without the lock
+
+A crowd of waiting jobs does not crowd the admission lock:
+
+- a job looks at a slot with a shared `flock`, let go at once: looks never get in each other's way, and a job taking
+  that slot under the admission lock waits the instant out. A job that finds none of its slots free waits for its
+  next poll, without the lock;
+- a job waiting for memory checks it (`vm_stat`, `ps`) without the lock, and takes the lock only when that check
+  finds room;
+- a job waiting for a slot takes the lock as soon as it sees one free, and checks there: the first job to get the
+  lock takes the slot, and the others find it taken at a glance. A freed slot costs one memory check, not one for
+  each waiting job;
+- each job also takes the lock at its first try, which makes its ticket (below) if it has to wait;
+- it waits at most 2 seconds for the lock, and gives `vm_stat` and `ps` at most 10 seconds each, then looks again: it
+  keeps touching its ticket, so it never loses its turn for being stuck behind the lock;
+- memory checks are spread out: a job checks every `--mem-recheck` seconds, or every 0.25 seconds times the number of
+  jobs waiting if that is longer, plus up to a tenth more at random. However many jobs wait, they check about four
+  times a second at most, and jobs started together drift apart. The job that goes first still checks every 2
+  seconds.
+
+So running jobs publish their process id in their slot files (a write under the lock) without waiting, and
+`satq status` gets the lock at once.
 
 ## Big jobs are not starved: aging
 
@@ -45,16 +71,31 @@ the old job a free slot (one of the old job's `--slots`) and its memory:
 
     available - promised - newer job's --mem-gb  >=  old job's --mem-gb + its --reserve-gb
 
-Only the oldest such job is protected; once it has started, the next oldest takes its place. Waiting jobs find each
-other through tickets: one small file per waiting satq in the lock folder, `satq-wait-<pid>`, made under the
-admission lock and kept locked by its satq, so a ticket left by a satq that died is recognised and removed. The old
-job checks at every poll (2 s) instead of every `--mem-recheck`, so it takes its room as soon as it is there. Two
-exceptions keep one job from holding up the queue for nothing:
+Only the oldest such job is protected; once it has started, the next oldest takes its place. A newer job that has a
+choice of free slots takes one the old job cannot use (beyond its `--slots`), or one of two or more free slots it
+can use, so it holds back only when it would take the old job's last free slot. Waiting jobs find each other through
+tickets: one small file per waiting satq in the lock folder, `satq-wait-<pid>`, made under the admission lock and
+kept locked by its satq, so a ticket left by a satq that died is recognised and removed. The old job checks at every
+poll (2 s) instead of every `--mem-recheck`, so it takes its room as soon as it is there. Two exceptions keep one job
+from holding up the queue for nothing:
 
 - its satq must still be checking: it touches its ticket at every poll, and a ticket untouched for 60 seconds (a satq
-  stopped with Ctrl-Z, say) gives no precedence;
+  stopped with Ctrl-Z, say) gives no precedence, nor does one dated more than 5 seconds ahead (touched before the
+  clock was set back, and not since);
 - it must fit once the running satq jobs have ended (available memory plus what they hold now covers its need); a
   job that would not fit even then gains nothing from holding others back.
+
+A waiting job works out whether it goes first just as the jobs that came after it do, passing over older jobs that
+would not fit even once the running jobs have ended. It works this out at each of its memory checks, and also at
+once when it reaches `SATQ_AGING_S` and when an older job that went first has started or gone. A newer job that held
+back tries again as soon as another slot is free or the job it held back for has started or gone, rather than at its
+next memory check.
+
+How long a job has waited, and which of two jobs came first, are measured on the uptime clock (`CLOCK_UPTIME_RAW`,
+the clock of Python's `time.monotonic()` on macOS), which reads the same in every process and is never stepped: each
+ticket records `since_up`, when its job came on that clock, as well as `since` in UTC. Setting the date, or an NTP
+correction, changes neither who goes first nor when. Like satq's other timers, the uptime clock stops while the Mac
+sleeps.
 
 The trade-off: while the old job goes first and does not fit yet, no newer job starts. The running jobs drain, and
 slots and memory stand idle until it fits, for at most the time the running jobs still have to run. A smaller
@@ -69,7 +110,9 @@ Each job is counted once: a busy slot holds an admitted job, and a job that wait
 `waiting`, its `phase` saying what its last try lacked (`waiting for a slot`, also when the free slot is kept for a
 job that goes first, or `waiting for memory`). `satq status` reads the slots and the waiting jobs under the admission
 lock, so no job is half-way through its admission when it looks, and a waiting job whose satq holds a slot (a 1.0
-job, below, or a 1.1 job that has just been admitted) is counted with its slot only.
+job, below, or a 1.1 job that has just been admitted) is counted with its slot only. An admission holds the lock
+only for a moment, so `satq status` waits at most 2 seconds for it, then reads without it. It lists the processes,
+and reads memory, after it has read the slots, so a job admitted while it waited for the lock is shown alive.
 
 ## Running next to 1.0 during an upgrade
 
@@ -82,12 +125,17 @@ share what matters:
 - 1.0 ignores the tickets (it lists only `satq-slot<digits>`).
 
 While both run, a 1.0 job still holds its slot while it waits for memory (1.1 counts it as busy and as promising
-nothing, as 1.0 does), and it knows nothing of aging, so it may start ahead of a 1.1 job that goes first. 1.0's own
-`satq status` may count a 1.1 job twice for the instant of its admission check.
+nothing, as 1.0 does), and it knows nothing of aging, so it may start ahead of a 1.1 job that goes first. 1.0 takes
+slots without the admission lock: a 1.0 job that tries a slot in the instant a 1.1 job looks at it finds it busy and
+tries the next one, or again 2 seconds later, and a slot that a 1.0 job takes between a 1.1 job's look and its check
+is simply busy for the check. 1.0's own `satq status` may, for an instant, show a slot as busy that a 1.1 job is
+looking at or taking.
 
 ## What does not change
 
 The options and their defaults, the exit codes (75 still means not admitted within `--admit-timeout`, for want of a
-slot or of memory), the `satq.tsv` columns (`wait_s` is still all the time before the job started), the `--json`
-fields and the protections. New settings: `SATQ_AGING_S`, and `SATQ_VM_STAT`, for tests only (the `vm_stat` program;
-the tests point it at one that reports a fixed amount of free memory).
+slot or of memory, or because they were found too late), the `satq.tsv` columns (`wait_s` is still all the time
+before the job started), the `--json` fields and the protections. `--mem-recheck` is still the time between a waiting
+job's memory checks; it is lengthened only while many jobs wait (see above). New settings: `SATQ_AGING_S`, and
+`SATQ_VM_STAT`, for tests only (the `vm_stat` program; the tests point it at one that reports a fixed amount of free
+memory).

@@ -312,10 +312,11 @@ block like this in `AGENTS.md`, `CLAUDE.md` or `GEMINI.md` is enough:
 
 - **Slots are lock files.** A slot is an exclusive `flock` on `satq-slot<k>` in the lock folder. The job is started
   with that file still open, so the kernel frees the slot only when the job's main process exits.
-- **A waiting job holds no slot.** Every 2 seconds it takes one more lock, the admission lock, and if a slot is free
-  it checks memory while it holds both: it reads `vm_stat`, lists the processes once (if a job has started),
-  subtracts what the admitted jobs may still grow into and records its admission before it lets go, so two jobs
-  never count the same free memory. If memory does not allow the job, it gives the slot back.
+- **A waiting job holds no slot.** Every 2 seconds it looks for a free slot and, when a memory check is due, reads
+  `vm_stat`, lists the processes once (if a job has started) and subtracts what the admitted jobs may still grow
+  into, all without the admission lock. It takes that lock only to be admitted: it checks once more, takes the slot
+  and records its admission before it lets go, so two jobs never count the same free memory, and a crowd of waiting
+  jobs does not queue for the lock.
 - **Waiting jobs know about each other** through a small ticket file each, so the one that has waited longest can go
   first.
 - **The tree is followed by sampling.** The job runs in its own session and process group. satq waits for it with

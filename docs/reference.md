@@ -29,7 +29,7 @@ satq run --lane NAME --mem-gb GB --cap SECONDS [options] -- COMMAND [ARGS...]
 | `--slots N` | `SATQ_SLOTS`, else performance cores | slots shared by every satq using the same lock folder |
 | `--reserve-gb GB` | `SATQ_RESERVE_GB`, else 4 | memory always left free |
 | `--admit-timeout SECONDS` | wait as long as it takes | give up (exit 75) if the job has not started by then; 0 = one try |
-| `--mem-recheck SECONDS` | 15 | how often a job waiting for memory checks it again (a job that goes first checks every 2 seconds) |
+| `--mem-recheck SECONDS` | 15 | how often a job waiting for memory checks it again (a job that goes first checks every 2 seconds; while more than `--mem-recheck` / 0.25 jobs wait, each checks less often) |
 | `--nice N` | 15 | niceness of the job (0 to 20; a job never runs nicer than satq itself) |
 | `--heartbeat FILE` | none | a file the job touches while it is alive, exported as `LANE_HEARTBEAT` and registered for `lanereg` |
 | `--ok-rc CODES` | | comma-separated exit codes logged as `ok`; all other codes are logged as `fail` |
@@ -39,18 +39,22 @@ would not be allowed to stop it at the cap.
 
 What it does:
 
-1. **Waits for a slot and for memory, holding no slot.** Every 2 seconds it takes the admission lock
-   (`$SATQ_LOCKS/satq-admit.lock`) and tries slots 0 to N-1, each an exclusive `flock` on
-   `$SATQ_LOCKS/satq-slot<k>`. If one is free and a memory check is due (at most every `--mem-recheck` seconds), it
-   checks whether free + inactive + speculative memory (`vm_stat`), minus what admitted satq jobs may still grow into
-   (each one's `--mem-gb` minus the resident memory of its process group; in full before the job has started, or if
-   `ps` fails), is at least `--mem-gb` plus `--reserve-gb`. If so, it keeps the slot and records its admission in the
-   slot file before it releases the lock; if not, it gives the slot back. Jobs that are still waiting reserve nothing.
+1. **Waits for a slot and for memory, holding no slot.** Every 2 seconds it looks at slots 0 to N-1, each an
+   `flock` on `$SATQ_LOCKS/satq-slot<k>`. If one is free and a memory check is due (every `--mem-recheck` seconds, or
+   less often while many jobs wait), it checks whether free + inactive + speculative memory (`vm_stat`), minus what
+   admitted satq jobs may still grow into (each one's `--mem-gb` minus the resident memory of its process group; in
+   full before the job has started, or if `ps` fails), is at least `--mem-gb` plus `--reserve-gb`. It looks without
+   the admission lock (`$SATQ_LOCKS/satq-admit.lock`), and takes it only to be admitted (at its first try, when it
+   sees a free slot after waiting for one, or when its look found room): it checks again and, if there is room, takes
+   the slot and records its admission in the slot file before it releases the lock. Jobs that are still waiting
+   reserve nothing.
 2. **Goes first once it has waited long.** A job that has waited longer than `SATQ_AGING_S` seconds (600) goes
    first: a job that came after it is admitted only if, once admitted, it leaves it a free slot (among its `--slots`)
-   and its memory. Only the oldest such job goes first, and only while its satq is still checking (every 2 seconds)
-   and if it would fit once the running satq jobs have ended. Each waiting satq has a ticket, `satq-wait-<pid>` in the
-   lock folder, which tells the others what it waits for and since when.
+   and its memory; given a choice of free slots, it takes one the old job cannot use. Only the oldest such job goes
+   first, and only while its satq is still checking (every 2 seconds) and if it would fit once the running satq jobs
+   have ended. Each waiting satq has a ticket, `satq-wait-<pid>` in the lock folder, which tells the others what it
+   waits for and since when. How long a job has waited is measured on the uptime clock, so setting the date or an NTP
+   correction does not change it.
 3. **Runs the job** at nice `--nice`, in its own session and process group, and registers it in the lane registry
    (see [lanereg](#lanereg)). The job inherits the slot's lock, so the slot stays taken while the job's main process
    lives, even if satq itself is killed. Children the job starts hold it only if they inherit the file descriptor
@@ -99,9 +103,10 @@ Shows each slot (free, or busy with its lane, job, satq process, `--mem-gb`, cur
 running and command), the jobs still waiting (for a slot or for memory), and memory: what is available and how much
 of it is promised to running jobs. Each job is counted once, in its slot or as waiting: a waiting job holds no slot,
 and `satq status` reads the slots and the waiting jobs under the admission lock, so no job is half-way through its
-admission. A busy slot whose satq has died shows `satq <pid> (dead: cap not enforced)`: its job runs on without a
-cap, and `lanereg reap --stale` lists it. A slot held by a job of satq 1.0 that is still waiting for memory (1.0
-waited in its slot) shows `waiting for memory` instead of the time running.
+admission (it waits at most 2 seconds for the lock, then reads without it). It lists the processes after it has read
+the slots, so a job admitted meanwhile is shown alive. A busy slot whose satq has died shows `satq <pid> (dead: cap
+not enforced)`: its job runs on without a cap, and `lanereg reap --stale` lists it. A slot held by a job of satq 1.0
+that is still waiting for memory (1.0 waited in its slot) shows `waiting for memory` instead of the time running.
 
 `--json` prints an object with `utc`, `locks` (the lock folder), `busy` (number of busy slots), `available_gb`,
 `promised_gb`, `slots` and `waiting`. Each slot has `slot` and `busy`; a busy one also has `satq_pid`, `satq_alive`,
@@ -251,20 +256,28 @@ a listing, and so without the protection check; that group holds only processes 
 
 - **Slots** are files in the lock folder. The job is started with its slot's descriptor open (`pass_fds`), so the
   kernel releases the slot only when the last holder exits.
-- **Admission** is one step under `satq-admit.lock`: satq tries a non-blocking `flock` on each slot in turn and, with
-  a free one in hand, reads `vm_stat`, takes one `ps` listing (if a job has started), adds up what every admitted
-  job may still grow into, applies the aging rule, and writes its admission into the slot file before it releases
-  the lock; otherwise it gives the slot back. Two jobs therefore never count the same free memory, and a waiting
-  job never holds a slot. satq 1.0 checks memory and records admissions under the same lock, in the same slot-file
-  format, so 1.0 jobs still running during an upgrade are counted as before (a 1.0 job still waits for memory in
-  its slot).
+- **Admission** is one step under `satq-admit.lock`: satq reads the slot files, reads `vm_stat`, takes one `ps`
+  listing (if a job has started), adds up what every admitted job may still grow into, applies the aging rule, and
+  takes a free slot (an exclusive `flock`) and writes its admission into the slot file before it releases the lock.
+  Two jobs therefore never count the same free memory, and a waiting job never holds a slot. A job waiting for
+  memory goes through the same steps without the lock, taking nothing, and takes the lock only when that look finds
+  room; a job waiting for a slot takes it as soon as it sees one free, so the first to get the lock takes the slot
+  and the others find it taken at a glance. Looks at slots use a shared `flock`, let go at once; a job waits at most
+  2 seconds for the lock and gives `vm_stat` and `ps` at most 10 seconds each. Its memory checks come every
+  `--mem-recheck` seconds, or every 0.25 seconds times the number of jobs waiting if that is longer, plus up to a
+  tenth at random. satq 1.0 checks memory and records admissions under the same lock, in the same slot-file format,
+  so 1.0 jobs still running during an upgrade are counted as before (a 1.0 job still waits for memory in its slot).
 - **Aging.** Waiting satq processes find each other through their tickets (`satq-wait-<pid>`, made under the lock
   and kept locked while the satq waits, so a dead satq's ticket is recognised by its free lock). A job that has
   waited longer than `SATQ_AGING_S` goes first: newer jobs are admitted only if they leave it a free slot and its
-  memory. Only the oldest such job goes first, it checks every 2 seconds, it loses its turn if its satq has not
-  checked for 60 seconds (stopped with Ctrl-Z, say), and it gets no turn if it would not fit even once the running
-  satq jobs have ended. While it goes first and does not fit yet, the machine drains: see the
-  [design note](design-1.1.md) for the trade-off.
+  memory, taking a slot it cannot use when they have the choice. Only the oldest such job goes first, it checks
+  every 2 seconds, it loses its turn if its satq has not checked for 60 seconds (stopped with Ctrl-Z, say), and it
+  gets no turn if it would not fit even once the running satq jobs have ended. A job works out whether it goes first
+  as the newer jobs do, at each memory check, as soon as it has waited `SATQ_AGING_S` and when an older job that went
+  first has started or gone; a newer job that held back tries again as soon as another slot is free or that job has
+  gone. Waiting time is measured on the uptime clock (`CLOCK_UPTIME_RAW`), which no change of the date moves. While
+  the old job goes first and does not fit yet, the machine drains: see the [design note](design-1.1.md) for the
+  trade-off.
 - **Identity.** A process is its pid plus its start time (`ps` lstart, to the second). macOS hands out pids in
   sequence, so a pid comes back only after the whole pid space (about 100,000) has been used, which on a machine
   busy with short-lived processes can take as little as half an hour. Every signal is checked against a listing
