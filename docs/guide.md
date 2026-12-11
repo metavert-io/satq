@@ -20,11 +20,15 @@ and lanereg are installed as in the [README](../README.md#install) and on your `
 - **A lane** is a label you choose for a line of work, such as `--lane php-sweep`. `satq status`, `satq log` and
   `lanereg` show it and can filter by it. 1 to 80 characters from `A-Z a-z 0-9 . _ : @ / + -`, starting with a
   letter or a digit.
-- **A slot.** At most N satq jobs run at once on the machine, one per slot. A job first waits for a free slot, then
-  for memory. Slots belong to a lock folder, so by default every agent and shell of one macOS user shares them.
+- **A slot.** At most N satq jobs run at once on the machine, one per slot. A job waits for a free slot and for
+  memory together, and holds no slot while it waits. Slots belong to a lock folder, so by default every agent and
+  shell of one macOS user shares them.
 - **The memory gate.** `--mem-gb` is what the job may need at its peak. The job starts once the memory that is
   available (free + inactive + speculative, from `vm_stat`), minus what the jobs already running may still grow
   into, covers its `--mem-gb` plus a reserve (`--reserve-gb`, 4 GB by default).
+- **Going first.** Smaller jobs may start ahead of a big one that is waiting for memory, but once a job has waited
+  10 minutes (`SATQ_AGING_S`), it goes first: jobs that came after it start only if they leave it a free slot and its
+  memory, so the machine drains until it fits.
 - **The cap.** `--cap` seconds after the job started, every process of its tree gets SIGTERM; `--grace` seconds
   later (30 by default), SIGKILL. satq then exits 124.
 - **The registry.** satq registers every job under its lane, with the processes it has seen in its tree, so that
@@ -55,6 +59,14 @@ echo 'export SATQ_SLOTS=4' >> ~/.zshenv
 
 A job that passes a larger `--slots` can still use the extra slots, so keep `--slots` out of the instructions you
 give agents.
+
+**How long a big job waits before it goes first.** 10 minutes by default. If your jobs mostly run for hours, a
+longer wait keeps the machine busier; if big jobs matter more than throughput, a shorter one starts them sooner (0:
+the job that has waited longest always goes first). Set it for everyone in the same file:
+
+```bash
+echo 'export SATQ_AGING_S=1800' >> ~/.zshenv
+```
 
 **Protecting your own services.** satq and lanereg never signal system, desktop and remote-access programs or AI
 coding agents (the full list is in the [reference](reference.md#protected-processes)). If the Mac runs services of
@@ -168,7 +180,9 @@ A busy slot whose satq has died shows `(dead: cap not enforced)`: its job runs o
 | you see | what it means and what to do |
 |---|---|
 | `satq: all N slots busy, waiting` for a long time | every slot holds a job. `satq status` shows which; if a slot's satq is `dead`, its job runs on without a cap until `lanereg reap --stale --kill` stops it |
-| `satq: waiting for memory: need X GB + 4.0 GB reserve; available Y GB, of which Z GB is promised` | available memory minus what running jobs may still take is below `--mem-gb` plus the reserve. Wait, lower an overestimated `--mem-gb`, or pass `--admit-timeout` to give up |
+| `satq: waiting for memory: need X GB + 4.0 GB reserve; available Y GB, of which Z GB is promised` | available memory minus what running jobs may still take is below `--mem-gb` plus the reserve. Wait, lower an overestimated `--mem-gb`, or pass `--admit-timeout` to give up. The job holds no slot meanwhile |
+| `satq: waiting: satq N (lane L) has waited 0:12:00 and goes first` | an older job has waited longer than `SATQ_AGING_S`, so newer jobs start only if they leave it a free slot and its memory. Running jobs drain until it fits; `satq status` shows it among the waiting jobs |
+| exit 75 and `a free slot and enough memory were found too late to start the job` | room turned up just as `--admit-timeout` ran out: the last check found it but ended after the timeout. Run the job again, or give it a longer `--admit-timeout` |
 | `satq run: refusing to run X: it is an agent, system or service program` | satq would not be allowed to stop X at the cap, so it does not start it. Run the solver itself, not the agent or app around it |
 | exit 2 and `satq runs on macOS only` | satq needs macOS (kqueue, `vm_stat`, the BSD `ps`) |
 | exit 2 and `SATQ_SLOTS must be a whole number` (or `SATQ_RESERVE_GB`, `SATQ_PROTECT`) | fix the setting in your environment |

@@ -15,7 +15,7 @@ clearer documentation.
 From the repository folder:
 
 ```bash
-python3 -I tests/test_satq_lanereg.py -v     # about 3 minutes; toy jobs only, no solver needed
+python3 -I tests/test_satq_lanereg.py -v     # about 4 minutes; toy jobs only, no solver needed
 python3 -I tests/test_solve_until.py -v      # a stand-in solver; with PySAT installed, 17 real solvers as well
 sh examples/quickstart.sh                    # the examples use throwaway state folders
 sh examples/stale_jobs.sh

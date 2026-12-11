@@ -6,36 +6,44 @@
   satq log [-n 20] [--lane NAME] [--json]
 
 run:
-  1. takes one of N slots (--slots; default: env SATQ_SLOTS, else the number of performance cores, else half the
-     logical CPUs): an flock on $SATQ_LOCKS/satq-slot<k>. The job inherits the lock, so the slot stays taken while
-     the job's main process lives, even if satq is killed (children the job starts keep it only if they inherit the
+  1. waits, holding no slot, until one of N slots is free (--slots; default: env SATQ_SLOTS, else the number of
+     performance cores, else half the logical CPUs) and free+inactive+speculative memory (vm_stat), minus what
+     admitted satq jobs may still grow into (their --mem-gb minus their current RSS), is at least --mem-gb plus a
+     reserve (--reserve-gb; default: env SATQ_RESERVE_GB, else 4 GB). It looks for a free slot every 2 s and, when
+     it finds one, checks memory (every --mem-recheck seconds, default 15, or less often while many jobs wait), all
+     without the admission lock; it takes that lock only to be admitted, checking once more, and then takes the slot
+     and admits the memory in one step, so no two jobs count the same free memory. A job that has waited longer than
+     SATQ_AGING_S seconds (default 600) goes first: newer jobs then start only if they leave it a free slot and its
+     memory, as long as its satq is still checking and it would fit once the running jobs have ended;
+  2. runs CMD at nice --nice (default 15) in its own session and process group, registered in lanes.tsv (see
+     lanereg). The slot is an flock on $SATQ_LOCKS/satq-slot<k> that the job inherits, so it stays taken while the
+     job's main process lives, even if satq is killed (children the job starts keep it only if they inherit the
      descriptor: Python's subprocess closes it by default);
-  2. waits until free+inactive+speculative memory (vm_stat), minus what running satq jobs may still grow into
-     (their --mem-gb minus their current RSS), is at least --mem-gb plus a reserve (--reserve-gb; default: env
-     SATQ_RESERVE_GB, else 4 GB); checked every 15 s;
-  3. runs CMD at nice --nice (default 15) in its own session and process group, registered in lanes.tsv (see lanereg);
-  4. at --cap seconds sends SIGTERM (and SIGCONT) to the job's process group and to all its descendants, waits
+  3. at --cap seconds sends SIGTERM (and SIGCONT) to the job's process group and to all its descendants, waits
      --grace (30 s), then SIGKILLs what is left; processes left behind by a job that exits on its own are stopped
      the same way. Descendants that left the job's group are found from samples of the job's tree (every second for
      the first 10 s, then every 5 s): one that both leaves the group and loses its parent between two samples can
      escape;
-  5. appends one row to satq.tsv: start/end UTC, lane, status, rc, wall, wait, maxrss (largest single process of the
-     job, from wait4), peak tree RSS (sum over the job's processes, sampled), CPU seconds, slot, cmd.
+  4. appends one row to satq.tsv: start/end UTC, lane, status, rc, wall, wait (for a slot and memory together),
+     maxrss (largest single process of the job, from wait4), peak tree RSS (sum over the job's processes, sampled),
+     CPU seconds, slot, cmd.
   If satq gets SIGTERM/SIGINT/SIGHUP before the job has ended, it stops the job the same way (at most 10 s of grace
   from then on), records status aborted and exits 128+signal.
   If satq is SIGKILLed, the job runs on without a cap, keeps its slot, and shows up in `lanereg reap --stale`.
   Programs satq would not be allowed to stop (agents, system and desktop programs, anything SATQ_PROTECT matches:
   see proctree.py) are refused.
 
-Exit codes: the job's own code; 124 = stopped at the cap; 75 = not admitted within --admit-timeout; 127 = could not
-start; 128+N = satq got signal N; 70 = internal error (if the job had started, it was stopped); 2 = usage or setup.
+Exit codes: the job's own code; 124 = stopped at the cap; 75 = not admitted within --admit-timeout (no slot or no
+memory in time); 127 = could not start; 128+N = satq got signal N; 70 = internal error (if the job had started, it
+was stopped); 2 = usage or setup.
 satq.tsv's status column (ok, fail, capped, admit-timeout, aborted, spawn-error, error; for SAT solvers sat, unsat,
 unknown for exit codes 10, 20, 0; --ok-rc sets which codes count as ok) tells these apart from a job that exits
 with 124 itself.
 The job's environment gets SATQ_LANE, SATQ_SLOT, SATQ_CAP, and LANE_HEARTBEAT if --heartbeat is given
 (solve_until touches it at every heartbeat).
 Files: $SATQ_HOME (default $XDG_STATE_HOME/satq, else ~/.local/state/satq) holds satq.tsv, lanes.tsv, lanes-seen/ and
-run/; the slot locks are in $SATQ_LOCKS (default $SATQ_HOME/locks).
+run/; the slot locks are in $SATQ_LOCKS (default $SATQ_HOME/locks), with satq-admit.lock and one satq-wait-<pid>
+ticket per waiting satq. SATQ_VM_STAT, for tests only, names the vm_stat program (default /usr/bin/vm_stat).
 """
 import argparse
 import errno
@@ -44,6 +52,7 @@ import glob
 import json
 import math
 import os
+import random
 import select
 import shlex
 import shutil
@@ -94,6 +103,21 @@ def job_status(cmd, rc, ok_rc=None):
 SAMPLE_FAST_S, FAST_FOR_S, SAMPLE_S = 1.0, 10.0, 5.0
 ABORT_GRACE_S = 10.0
 GB = 1024.0 ** 3
+POLL_S = 2.0            # a waiting satq looks for a free slot this often
+CHECK_S = 10.0          # the longest a waiting satq lets vm_stat or ps run in one check
+MEM_SPREAD_S = 0.25     # waiting satq processes check memory each every --mem-recheck seconds, or every MEM_SPREAD_S
+                        # times the number waiting if that is longer: all together about 4 times a second at most
+AGING_S = 600.0         # default SATQ_AGING_S: a job that has waited this long goes first
+CHECKIN_S = 60.0        # a waiting satq that has not checked for this long does not go first (it may be stopped)
+CHECKIN_AHEAD_S = 5.0   # nor one whose ticket was touched further ahead than this (before the clock stepped back)
+STATUS_LOCK_S = 2.0     # satq status waits this long for the admission lock (an admission holds it for a moment),
+                        # then reads without it
+VM_STAT = os.environ.get('SATQ_VM_STAT') or '/usr/bin/vm_stat'      # for tests only: one that reports fixed memory
+# How long a job has waited, and which of two jobs came first, are measured on this clock, not in UTC: it never steps
+# (an NTP correction or a changed date moves UTC, not it), and it reads the same in every process. On macOS it is
+# CLOCK_UPTIME_RAW, which stops while the Mac sleeps. Read it with time.clock_gettime (uptime()), not time.monotonic():
+# on Python 3.9 time.monotonic() counts from the start of each process, so two satq processes could not compare it.
+UPTIME_CLOCK = getattr(time, 'CLOCK_UPTIME_RAW', time.CLOCK_MONOTONIC)
 
 
 def say(msg):
@@ -129,15 +153,20 @@ def remaining(deadline):
     return None if deadline is None else max(0.0, deadline - time.monotonic())
 
 
+def uptime():
+    """Seconds on UPTIME_CLOCK: comparable across satq processes, and never stepped."""
+    return time.clock_gettime(UPTIME_CLOCK)
+
+
 # ---- memory ------------------------------------------------------------------------------------------------------
 
-def vm_available_gb():
-    """free + inactive + speculative pages from vm_stat, in GB (None if vm_stat fails). vm_stat's "Pages free"
-    already has the speculative pages taken out (Mach's own free count includes them), so adding the two counts
-    nothing twice."""
+def vm_available_gb(timeout=30.0):
+    """free + inactive + speculative pages from vm_stat, in GB (None if vm_stat fails or takes longer than `timeout`
+    seconds). vm_stat's "Pages free" already has the speculative pages taken out (Mach's own free count includes
+    them), so adding the two counts nothing twice."""
     try:
-        out = subprocess.run(['/usr/bin/vm_stat'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             universal_newlines=True, timeout=30).stdout
+        out = subprocess.run([VM_STAT], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             universal_newlines=True, timeout=timeout).stdout
     except (OSError, subprocess.SubprocessError):
         return None
     page, vals = 4096, {}
@@ -175,7 +204,7 @@ def read_slot(f):
         try:
             return json.loads(f.read() or '{}')
         except ValueError:
-            time.sleep(0.05)                    # caught a rewrite half-way (only `status` can: see admit_lock)
+            time.sleep(0.05)        # caught a write half-way (only a reader without the admission lock can)
     return {}
 
 
@@ -187,8 +216,10 @@ def write_slot(f, info):
 
 
 def admit_lock(timeout):
-    """The admission lock, held while memory is checked and while an admitted job's slot file is rewritten, so an
-    admission never reads a half-written slot file. Returns the open file, or None after `timeout` seconds."""
+    """The admission lock, held while a waiting job checks memory once more before it takes its slot and records its
+    admission (or, if it is not admitted, what it lacks), while it makes its ticket, while an admitted job's slot file
+    is rewritten and while satq status reads the slots and the waiting jobs: an admission is one step for everyone
+    else, and never reads a half-written slot file. Returns the open file, or None after `timeout` seconds."""
     lk = open(os.path.join(pt.LOCKS, 'satq-admit.lock'), 'a+')
     if pt.flock_wait(lk, fcntl.LOCK_EX, timeout):
         return lk
@@ -197,7 +228,8 @@ def admit_lock(timeout):
 
 
 def slot_state(k):
-    """None if slot k is free, else the holder's info dict (from the lock file)."""
+    """None if slot k is free, else the holder's info dict (from the lock file). It looks with a shared lock, let go at
+    once: looks never get in each other's way, and a job taking the slot meanwhile waits a moment (take_slot)."""
     if not os.path.exists(slot_path(k)):
         return None
     try:
@@ -206,7 +238,7 @@ def slot_state(k):
         return None
     with f:
         try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError as e:
             if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise
@@ -215,90 +247,376 @@ def slot_state(k):
         return None
 
 
-def take_slot(n, deadline):
-    """Wait for one of slots 0..n-1; returns (k, file), or None once the deadline (monotonic) has passed. The first
-    try is always made; no try is made after the deadline."""
-    os.makedirs(pt.LOCKS, exist_ok=True)
-    said = False
-    while True:
-        for k in range(n):
-            f = open(slot_path(k), 'a+')
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return k, f
-            except OSError as e:
-                f.close()
-                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                    raise
-        if not said:
-            say('all %d slots busy, waiting' % n)
-            said = True
-        left = remaining(deadline)
-        if left is not None and left <= 0:
-            return None
-        time.sleep(2.0 if left is None else min(2.0, left))
-        if deadline is not None and time.monotonic() >= deadline:
-            return None
+def take_slot(k):
+    """Take slot k, under the admission lock: the open file holding its lock, or None if it is taken (by a satq 1.0,
+    which takes slots without the admission lock). Waits up to 0.2 s, for a look at the slot (slot_state) to end."""
+    f = open(slot_path(k), 'a+')
+    try:
+        if pt.flock_wait(f, fcntl.LOCK_EX, 0.2):
+            return f
+    except BaseException:
+        f.close()
+        raise
+    f.close()
+    return None
 
 
-def growth_gb(procs, skip_slot):
-    """Memory running satq jobs may still take: sum over admitted jobs of max(0, mem_gb - RSS of the job's group).
-    procs None (ps failed): every admitted job counts in full."""
-    total = 0.0
-    for k in slot_numbers():
-        if k == skip_slot:
-            continue
-        info = slot_state(k)
-        if not info or not info.get('admitted_utc'):     # jobs still waiting reserve nothing
+def promised(infos, procs):
+    """(growth, held) in GB over the admitted jobs among `infos` (slot details): what they may still take, each its
+    --mem-gb minus the RSS of its process group (in full until the job has started, or if procs is None), and what
+    they hold now (their RSS)."""
+    grow = held = 0.0
+    for info in infos:
+        if not info or not info.get('admitted_utc'):    # not admitted: reserves nothing (satq 1.0 waits in a slot)
             continue
         mem = float(info.get('mem_gb') or 0)
         job = info.get('job_pid')
         if not job or procs is None:
-            total += mem
+            grow += mem
             continue
         rss = sum(p.rss_kb for p in procs.values() if p.pgid == job and not p.zombie) / 1024.0 ** 2
-        total += max(0.0, mem - rss)
-    return total
+        grow += max(0.0, mem - rss)
+        held += rss
+    return grow, held
 
 
-def admit(k, f, info, mem_gb, reserve_gb, deadline, recheck):
-    """Wait until memory allows the job, and record the admission in the slot file (under the admission lock).
-    Returns (available, promised) GB, or None once the deadline has passed (the first check is always made)."""
-    said, first = False, True
-    while True:
-        left = remaining(deadline)
-        if not first and left is not None and left <= 0:
-            return None
-        lk = admit_lock(30.0 if left is None else max(left, 2.0 if first else 0.0))
-        first_try, first = first, False
-        if lk is None:
+# ---- the queue: a ticket for each waiting satq -------------------------------------------------------------------
+
+def ticket_take(me):
+    """This satq's ticket, made under the admission lock: a file in the lock folder that says what it waits for, kept
+    locked while it waits, so that the ticket of a satq that has died is left unlocked. None if it cannot be made
+    (the job then only misses going first after SATQ_AGING_S)."""
+    try:
+        f = open(os.path.join(pt.LOCKS, 'satq-wait-%d' % os.getpid()), 'a+')
+    except OSError:
+        return None
+    try:
+        # a reader may hold a stale ticket of an earlier process with this pid for an instant
+        if pt.flock_wait(f, fcntl.LOCK_EX, 2.0):
+            write_slot(f, me)
+            return f
+    except OSError:
+        pass
+    except BaseException:
+        f.close()
+        raise
+    f.close()
+    return None
+
+
+def ticket_drop(f):
+    try:
+        os.unlink(f.name)
+    except OSError:
+        pass
+    f.close()
+
+
+def tickets(prune=False):
+    """What the other waiting satq processes of this lock folder wait for, from their tickets, each with 'checkin'
+    (when its satq last checked: the ticket's mtime). A ticket nobody holds (its satq has died) is left out; with
+    prune it is removed, which only a caller holding the admission lock may ask for (tickets are made under it)."""
+    out = []
+    for p in glob.glob(os.path.join(pt.LOCKS, 'satq-wait-*')):
+        tail = os.path.basename(p)[len('satq-wait-'):]
+        if not tail.isdigit() or int(tail) == os.getpid():
             continue
-        avail = grow = None
         try:
-            avail = vm_available_gb()
+            f = open(p)
+        except OSError:
+            continue
+        with f:
             try:
-                procs = pt.snapshot(timeout=10.0 if left is None else min(10.0, max(1.0, left)))
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                w = read_slot(f)                # held: its satq is waiting
+                if w:
+                    w['checkin'] = os.fstat(f.fileno()).st_mtime
+                    out.append(w)
+                continue
+        if prune:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    return out
+
+
+def still_waiting(pid, now):
+    """The satq `pid` still waits and checks (checked_in): its ticket is there, held by it, and touched lately. Looks
+    without the admission lock."""
+    try:
+        f = open(os.path.join(pt.LOCKS, 'satq-wait-%d' % pid))
+    except OSError:
+        return False
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            return checked_in(os.fstat(f.fileno()).st_mtime, now)
+        return False                            # nobody holds it: its satq has died
+
+
+def came(w, now_up, now):
+    """When a waiting job came, on the uptime clock: its ticket's since_up; for a ticket without one (an earlier build
+    of 1.1), its UTC since, converted at the current offset between the two clocks."""
+    if w.get('since_up') is not None:
+        return float(w['since_up'])
+    return now_up - (now - pt.utc_epoch(w['since']))
+
+
+def checked_in(t, now):
+    """A satq that last touched its ticket at t (the ticket's mtime, UTC) is still checking: it did so within the last
+    CHECKIN_S seconds, and t is not ahead of now (it is when the clock has stepped back since, and the satq has not
+    touched its ticket again)."""
+    return -CHECKIN_AHEAD_S <= now - t <= CHECKIN_S
+
+
+def goes_first(w, now_up, now):
+    """(since, satq pid, GB needed, slots, ticket) for a waiting job that goes first now: it has waited longer than its
+    SATQ_AGING_S, measured on the uptime clock (since is on that clock), and its satq is still checking (checked_in).
+    None otherwise."""
+    try:
+        since = came(w, now_up, now)
+        if now_up - since < float(w['aging_s']) or not checked_in(w['checkin'], now):
+            return None
+        return since, int(w['satq_pid']), float(w['mem_gb']) + float(w['reserve_gb']), int(w['slots']), w
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def admit(a, info, state, deadline, since_up):
+    """Wait, holding no slot, until a slot is free and memory allows the job; then take the slot and record the
+    admission in its file, in one hold of the admission lock. Returns ((k, slot file), 'ok'), or (None, why) once the
+    deadline has passed, why being what the last try lacked: 'slot', 'memory' or 'first' (a job that has waited
+    longer goes first), or 'late' (it found a slot and memory too late: its checks ended after the deadline, or the
+    admission lock stayed busy until then). The first try is always made; none is made after the deadline.
+    since_up: when the job came, on the uptime clock.
+
+    The first try is made under the admission lock, which also makes the job's ticket. After that a job that lacked
+    memory looks without the lock first (look): only if that look finds room does it take the lock and check again,
+    and that check admits it if the room is still there. A job that lacked a slot looks for a free one without the
+    lock and, once there is one, checks under the lock straight away: the first job to get the lock takes the slot if
+    it fits, and the others find it taken at a glance. A job that waited for the lock in vain (POLL_S at most) tries
+    again as one that lacked a slot does, without another look. So no job holds the lock while it waits, and none
+    checks memory under it but to be admitted.
+
+    The job's phase, in its run file (state) for satq status, is what it last found lacking. It has none before its
+    first check, which is made under the lock (a job without a ticket checks only there), and a check under the lock
+    records it before letting the lock go: status, which reads under the lock, is never behind such a check, and never
+    shows a phase the job has not found. A look without the lock records it right after the look."""
+    me = {'satq_pid': os.getpid(), 'lane': a.lane, 'since': state['since'], 'since_up': since_up, 'mem_gb': a.mem_gb,
+          'reserve_gb': a.reserve_gb, 'slots': a.slots, 'aging_s': a.aging_s}
+    mine = (since_up, me['satq_pid'])
+    need = a.mem_gb + a.reserve_gb
+    q = {'ticket': None,
+         'lacks': 'slot',   # what its last try lacked: 'slot' (also when the lock stayed busy), 'memory', or 'kept'
+                            # (it left the only free slot that a job that goes first could use to that job)
+         'next_mem': 0.0,   # no memory check before then (monotonic), unless this job goes first or something changed
+         'first': False,    # at its last look this job went first: it looks at every poll, not every --mem-recheck
+         'aged': False,     # at its last look it had waited SATQ_AGING_S
+         'blockers': (),    # the older jobs that went first at its last look (satq pids): once one has gone, it looks
+                            # again, since it may go first now, or no longer have to hold back
+         'kept': None}      # the free slots when it last left one to a job that goes first: it tries again as soon
+                            # as another is free
+    said = set()
+
+    def ahead(now_up, now, locked):
+        """Waiting jobs that came before this one and go first now, oldest first."""
+        return sorted((g for g in (goes_first(w, now_up, now) for w in tickets(prune=locked)) if g and g[:2] < mine),
+                      key=lambda g: g[:2])
+
+    def look(locked):
+        """What the machine allows this job now: ('ok', (k, available GB, promised GB)), k a free slot to take, or (why,
+        detail): 'slot' (none of its slots is free), 'memory' (detail: available and promised GB, None where not known)
+        or 'first' (detail: the ticket of the job that goes first, the GB it needs, when it came, the free slots and
+        what this job would take from it, lacks 'memory' or 'slot'). Without the admission lock (locked False) it only
+        predicts. Once it has read memory, it records in q whether this job goes first."""
+        states = {m: slot_state(m) for m in sorted(set(range(a.slots)) | set(slot_numbers()))}
+        free = [m for m in range(a.slots) if states[m] is None]
+        if not free:
+            return 'slot', None
+        now_up, now = uptime(), time.time()
+        aged = now_up - since_up >= a.aging_s
+        avail = vm_available_gb(CHECK_S)
+        if avail is None:
+            q['aged'] = aged
+            return 'memory', (None, None)
+        # the jobs that go first matter if this job may go first itself, or if memory might allow it
+        older = ahead(now_up, now, locked) if aged or avail >= need else []
+        infos = list(states.values())
+        procs = None
+        if any(i and i.get('admitted_utc') and i.get('job_pid') for i in infos) \
+                and (older or avail >= need or 'memory' not in said):
+            left = remaining(deadline)
+            try:
+                procs = pt.snapshot(timeout=CHECK_S if left is None else min(CHECK_S, max(1.0, left)))
             except pt.SnapshotError as e:
-                procs = None
                 say('cannot list processes (%s): counting running jobs at their full --mem-gb' % e)
-            grow = growth_gb(procs, k)
-            if avail is not None and avail - grow >= mem_gb + reserve_gb:
-                if not first_try and deadline is not None and time.monotonic() >= deadline:
-                    return None             # the checks ran past the deadline: do not admit late
-                info.update({'admitted_utc': pt.utc(), 'avail_gb': round(avail, 1), 'promised_gb': round(grow, 1)})
-                write_slot(f, info)
-                return avail, grow
+        grow, held = promised(infos, procs)
+        # the older jobs that go first and would fit once the running jobs have ended (holding back for the others
+        # cannot help them); with none, this job goes first if it has waited long enough, as newer jobs reckon too
+        fit = [g for g in older if avail + held >= g[2]]
+        q.update(aged=aged, first=aged and not fit, blockers=tuple(g[1] for g in fit))
+        if avail - grow < need:
+            return 'memory', (avail, grow)
+        if not fit:
+            return 'ok', (free[0], avail, grow)
+        since_w, _, need_w, slots_w, w = fit[0]            # only the oldest of them goes first
+        them = {'w': w, 'need': need_w, 'since': since_w, 'free': free}
+        if avail - grow - a.mem_gb < need_w:
+            return 'first', dict(them, lacks='memory')
+        # a slot that leaves it one of its --slots free: one it cannot use, or one of two or more it can
+        outside = [m for m in free if m >= slots_w]
+        if outside:
+            return 'ok', (outside[0], avail, grow)
+        if sum(1 for m in range(slots_w) if states.get(m) is None) > 1:
+            return 'ok', (free[0], avail, grow)
+        return 'first', dict(them, lacks='slot')
+
+    def record_phase(why, detail):
+        """Record what this job waits for, from what a try lacked (why, detail), in its run file for satq status."""
+        lacks = detail['lacks'] if why == 'first' else why
+        phase = 'waiting for memory' if lacks == 'memory' else 'waiting for a slot'
+        if state.get('phase') != phase:
+            set_phase(state, phase)
+
+    def attempt(first, race):
+        """One try: ('ok', (k, slot file)), the slot taken and the admission recorded, or (why, detail) holding no
+        slot; why also 'late', or 'busy' if the admission lock stayed busy (detail 'late' if a look had found room).
+        race: it lacked a slot, or the lock stayed busy, so it checks under the lock as soon as one is free."""
+        if q['ticket'] is not None:                     # (a job without a ticket goes straight to the lock)
+            if race:
+                if all(slot_state(m) is not None for m in range(a.slots)):
+                    return 'slot', None
+            else:
+                why, detail = look(False)
+                if why != 'ok':
+                    return why, detail
+                if deadline is not None and time.monotonic() >= deadline:
+                    return 'late', None
+        left = remaining(deadline)
+        lk = admit_lock(POLL_S if first or left is None else min(POLL_S, left))
+        if lk is None:
+            return 'busy', ('late' if q['ticket'] is not None and not race else None)
+        try:
+            why, detail = look(True)
+            if why == 'ok':
+                k, avail, grow = detail
+                f = take_slot(k)
+                if f is None:
+                    why, detail = 'slot', None
+                elif not first and deadline is not None and time.monotonic() >= deadline:
+                    f.close()
+                    return 'late', None                 # the checks ran past the deadline: do not admit late
+                else:
+                    try:
+                        t = pt.utc()
+                        info.update({'since': t, 'admitted_utc': t, 'avail_gb': round(avail, 1),
+                                     'promised_gb': round(grow, 1)})
+                        write_slot(f, info)
+                    except BaseException:
+                        f.close()
+                        raise
+                    if q['ticket'] is not None:
+                        ticket_drop(q['ticket'])        # with the admission, under the lock: never in both
+                        q['ticket'] = None
+                    return 'ok', (k, f)
+            record_phase(why, detail)                   # before the lock is let go: satq status reads under it
+            if q['ticket'] is None:
+                tickets(prune=True)                     # removes the tickets of satq processes that have died
+                q['ticket'] = ticket_take(me)
         finally:
             lk.close()
-        left = remaining(deadline)
-        if left is not None and left <= 0:
-            return None
-        if not said:
-            say('waiting for memory: need %.1f GB + %.1f GB reserve; available %s GB, of which %s GB is promised '
-                'to running jobs (rechecked every %gs)' % (mem_gb, reserve_gb, '?' if avail is None else '%.1f' % avail,
-                                                          '?' if grow is None else '%.1f' % grow, recheck))
-            said = True
-        time.sleep(recheck if left is None else min(recheck, left))
+        return why, detail
+
+    def idle():
+        """(seconds to wait before the next try, 0 to try now; whether that try races for a free slot), from what can
+        be seen without the lock."""
+        race = q['lacks'] == 'slot'
+        if q['first']:
+            return 0.0, race
+        to_age = float('inf') if q['aged'] else since_up + a.aging_s - uptime()
+        if to_age <= 0:
+            return 0.0, False       # it has waited SATQ_AGING_S since its last look: it may go first
+        now = time.time()
+        if not all(still_waiting(p, now) for p in q['blockers']):
+            return 0.0, False       # an older job that went first has started or gone
+        if q['kept'] is not None and any(slot_state(m) is None for m in range(a.slots) if m not in q['kept']):
+            return 0.0, True        # another slot is free: perhaps one for each
+        return max(0.0, min(q['next_mem'] - time.monotonic(), to_age)), race
+
+    def interval():
+        """Seconds to the next memory check: --mem-recheck, or longer while many jobs wait, so that all of them together
+        check about once every MEM_SPREAD_S seconds at most; and up to a tenth more at random, so that jobs started
+        together drift apart."""
+        n = len(glob.glob(os.path.join(pt.LOCKS, 'satq-wait-*')))
+        return max(a.mem_recheck, MEM_SPREAD_S * n) * random.uniform(1.0, 1.1)
+
+    why, tries, race = 'slot', 0, True
+    try:
+        while True:
+            left = remaining(deadline)
+            if tries and left is not None and left <= 0:
+                return None, why
+            if q['ticket'] is not None:
+                try:
+                    os.utime(q['ticket'].fileno())      # this satq is still checking (see goes_first)
+                except OSError:
+                    pass
+            if tries:
+                wait, race = idle()
+                if wait > 0:
+                    time.sleep(min(POLL_S, wait) if left is None else min(POLL_S, wait, left))
+                    continue
+            first, tries = not tries, tries + 1
+            now_why, detail = attempt(first, race)
+            if now_why == 'ok':
+                return detail, 'ok'
+            if now_why == 'late':
+                return None, now_why
+            if now_why == 'busy':
+                # the lock stayed busy for a while: try again at once, going straight for the lock while one of its
+                # slots is free, as a job that lacked a slot does. A job whose look had found room does not look again
+                # first: vm_stat and ps before every try would only load the machine while the lock is held up
+                why = detail or why
+                q['lacks'], q['kept'], q['next_mem'] = 'slot', None, 0.0
+                continue
+            why = now_why
+            lacks = detail['lacks'] if why == 'first' else why
+            q['lacks'] = 'kept' if why == 'first' and lacks == 'slot' else lacks
+            q['kept'] = frozenset(detail['free']) if q['lacks'] == 'kept' else None
+            if why != 'slot':
+                q['next_mem'] = time.monotonic() + interval()
+            record_phase(why, detail)       # (a try under the lock has recorded it already, before letting it go)
+            if why not in said:
+                said.add(why)
+                if why == 'slot':
+                    say('all %d slots busy, waiting' % a.slots)
+                elif why == 'memory':
+                    avail, grow = detail
+                    say('waiting for memory: need %.1f GB + %.1f GB reserve; available %s GB, of which %s GB is '
+                        'promised to running jobs (rechecked every %gs)'
+                        % (a.mem_gb, a.reserve_gb, '?' if avail is None else '%.1f' % avail,
+                           '?' if grow is None else '%.1f' % grow, a.mem_recheck))
+                else:
+                    w = detail['w']
+                    say('waiting: satq %s (lane %s) has waited %s and goes first; jobs that came after it start only '
+                        'if they leave it a free slot and %.1f GB' % (w.get('satq_pid'), w.get('lane'),
+                                                                      pt.dur(uptime() - detail['since']),
+                                                                      detail['need']))
+            left = remaining(deadline)
+            if left is not None and left <= 0:
+                return None, why
+            pause = min(POLL_S, a.mem_recheck) if lacks == 'memory' else POLL_S
+            time.sleep(pause if left is None else min(pause, left))
+    finally:
+        if q['ticket'] is not None:
+            ticket_drop(q['ticket'])
 
 
 # ---- run state (for satq status) ---------------------------------------------------------------------------------
@@ -362,7 +680,7 @@ def cmd_run(a):
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, _on_signal)
     tidy_run_dir()
-    t_sub, m_sub = time.time(), time.monotonic()
+    t_sub, m_sub, u_sub = time.time(), time.monotonic(), uptime()
     deadline = None if a.admit_timeout is None else m_sub + a.admit_timeout
     try:
         cwd = os.getcwd()
@@ -393,23 +711,25 @@ def cmd_run(a):
 
     slot_f = None
     try:
-        set_phase(state, 'waiting for a slot')
-        got = take_slot(a.slots, deadline)
+        # no phase yet: satq status lists the job once a check has found what it lacks (admit records it)
+        info = {'satq_pid': os.getpid(), 'lane': a.lane, 'mem_gb': a.mem_gb, 'cap_s': a.cap, 'cmd': row['cmd'][:300]}
+        got, why = admit(a, info, state, deadline, u_sub)
         if got is None:
-            say('no slot free within --admit-timeout %gs' % a.admit_timeout)
+            if why == 'slot':
+                say('no slot free within --admit-timeout %gs' % a.admit_timeout)
+            elif why == 'first':
+                say('not admitted within --admit-timeout %gs: a job that has waited longer goes first'
+                    % a.admit_timeout)
+            elif why == 'late':
+                say('not admitted within --admit-timeout %gs: a free slot and enough memory were found too late to '
+                    'start the job' % a.admit_timeout)
+            else:
+                say('memory did not allow %.1f GB (+ %.1f GB reserve) within --admit-timeout %gs'
+                    % (a.mem_gb, a.reserve_gb, a.admit_timeout))
             return finish('admit-timeout', 75)
         k, slot_f = got
         row['slot'] = k
-        info = {'satq_pid': os.getpid(), 'lane': a.lane, 'mem_gb': a.mem_gb, 'cap_s': a.cap, 'since': pt.utc(),
-                'cmd': row['cmd'][:300]}
-        write_slot(slot_f, info)
         state['slot'] = k
-        set_phase(state, 'waiting for memory')
-        if admit(k, slot_f, info, a.mem_gb, a.reserve_gb, deadline, a.mem_recheck) is None:
-            say('memory did not allow %.1f GB (+ %.1f GB reserve) within --admit-timeout %gs'
-                % (a.mem_gb, a.reserve_gb, a.admit_timeout))
-            slot_f.close()
-            return finish('admit-timeout', 75)
         env = dict(os.environ, SATQ_LANE=a.lane, SATQ_SLOT=str(k), SATQ_CAP='%g' % a.cap)
         if heartbeat:
             env['LANE_HEARTBEAT'] = heartbeat
@@ -624,32 +944,49 @@ def cmd_run(a):
 # ---- status / log ------------------------------------------------------------------------------------------------
 
 def cmd_status(a):
-    procs = pt.snapshot()
-    slots = []
-    for k in sorted(set(range(a.slots)) | set(slot_numbers())):
-        info = slot_state(k)
-        s = {'slot': k, 'busy': info is not None}
-        if info is not None:
-            job = info.get('job_pid')
-            s.update(info)
-            if job:
-                s['job_alive'] = pt.same(procs, job, info.get('job_lstart'))
-                s['rss_gb'] = round(sum(p.rss_kb for p in procs.values() if p.pgid == job and not p.zombie)
-                                    / 1024.0 ** 2, 2)
-            sp = info.get('satq_pid')
-            s['satq_alive'] = bool(sp) and sp in procs and not procs[sp].zombie
-        slots.append(s)
-    waiting = []
-    for p in sorted(glob.glob(os.path.join(RUN, 'satq-*.json'))):
+    lk = None
+    if os.path.isdir(pt.LOCKS):
         try:
-            with open(p) as f:
-                w = json.load(f)
-        except (OSError, ValueError):
-            continue
-        if w.get('phase', '').startswith('waiting') and w.get('satq_pid') in procs:
-            waiting.append(w)
+            # under it, no admission is half-way while the slots and the waiting jobs are read, and every check a
+            # waiting job made under it has recorded what it lacked
+            lk = admit_lock(STATUS_LOCK_S)
+        except OSError:
+            lk = None
+    try:
+        slots, runs = [], []
+        for k in sorted(set(range(a.slots)) | set(slot_numbers())):
+            info = slot_state(k)
+            s = {'slot': k, 'busy': info is not None}
+            s.update(info or {})
+            slots.append(s)
+        for p in sorted(glob.glob(os.path.join(RUN, 'satq-*.json'))):
+            try:
+                with open(p) as f:
+                    runs.append(json.load(f))
+            except (OSError, ValueError):
+                continue
+    finally:
+        if lk is not None:
+            lk.close()
+    # the processes are listed after the slots have been read, so a job admitted while status waited for the lock is
+    # among them; memory is read with them
+    procs = pt.snapshot()
     avail = vm_available_gb()
-    grow = growth_gb(procs, None)
+    for s in slots:
+        if not s['busy']:
+            continue
+        job = s.get('job_pid')
+        if job:
+            s['job_alive'] = pt.same(procs, job, s.get('job_lstart'))
+            s['rss_gb'] = round(sum(p.rss_kb for p in procs.values() if p.pgid == job and not p.zombie) / 1024.0 ** 2,
+                                2)
+        sp = s.get('satq_pid')
+        s['satq_alive'] = bool(sp) and sp in procs and not procs[sp].zombie
+    holders = {s.get('satq_pid') for s in slots if s['busy']}
+    # a satq that holds a slot is counted there only (a satq 1.0 holds one while it waits for memory)
+    waiting = [w for w in runs if w.get('phase', '').startswith('waiting') and w.get('satq_pid') in procs
+               and w.get('satq_pid') not in holders]
+    grow = promised([s for s in slots if s['busy']], procs)[0]
     out = {'utc': pt.utc(), 'locks': pt.LOCKS, 'slots': slots, 'busy': sum(s['busy'] for s in slots),
            'waiting': waiting, 'available_gb': None if avail is None else round(avail, 1),
            'promised_gb': round(grow, 1)}
@@ -664,8 +1001,9 @@ def cmd_status(a):
         if not s['busy']:
             print('  slot %d  free' % s['slot'])
             continue
-        run = pt.dur(now - pt.utc_epoch(s['admitted_utc'])) if s.get('admitted_utc') else '-'
-        print('  slot %d  busy  lane %s  job %s%s  satq %s%s  mem %s GB  rss %s GB  running %s  %s' % (
+        run = 'running %s' % pt.dur(now - pt.utc_epoch(s['admitted_utc'])) if s.get('admitted_utc') else \
+            'waiting for memory'        # a satq 1.0 job, which holds its slot while it waits
+        print('  slot %d  busy  lane %s  job %s%s  satq %s%s  mem %s GB  rss %s GB  %s  %s' % (
             s['slot'], s.get('lane'), s.get('job_pid', '-'), '' if s.get('job_alive', True) else ' (gone)',
             s.get('satq_pid'), '' if s.get('satq_alive') else ' (dead: cap not enforced)', s.get('mem_gb'),
             s.get('rss_gb', '-'), run, (s.get('cmd') or '')[:80]))
@@ -759,6 +1097,13 @@ def main(argv=None):
         except ValueError:
             return usage('satq: SATQ_RESERVE_GB must be a number (got %r)' % os.environ.get('SATQ_RESERVE_GB'))
     if a.verb == 'run':
+        v = os.environ.get('SATQ_AGING_S', '').strip()
+        try:
+            a.aging_s = float(v) if v else AGING_S
+        except ValueError:
+            a.aging_s = float('nan')
+        if not (math.isfinite(a.aging_s) and a.aging_s >= 0):
+            return usage('satq: SATQ_AGING_S must be a number of seconds >= 0 (got %r)' % v)
         return cmd_run(a)
     try:
         if a.verb == 'status':
