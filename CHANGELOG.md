@@ -4,7 +4,7 @@ All notable changes to satq are recorded here. Versions follow [Semantic Version
 command line, the exit codes, the `--json` output, the log columns, the environment variables and `solve_until`'s
 API are what a version number speaks for.
 
-## 1.1.0 (2026-12-10)
+## 1.1.0 (2026-12-11)
 
 A job waiting for memory no longer holds a slot. [docs/design-1.1.md](docs/design-1.1.md) explains the design.
 
