@@ -46,8 +46,8 @@ What it does:
    full before the job has started, or if `ps` fails), is at least `--mem-gb` plus `--reserve-gb`. It looks without
    the admission lock (`$SATQ_LOCKS/satq-admit.lock`), and takes it only to be admitted (at its first try, when it
    sees a free slot after waiting for one, or when its look found room): it checks again and, if there is room, takes
-   the slot and records its admission in the slot file before it releases the lock. Jobs that are still waiting
-   reserve nothing.
+   the slot and records its admission in the slot file before it releases the lock; if not, it records what it lacks
+   (shown by [satq status](#satq-status)) before it releases the lock. Jobs that are still waiting reserve nothing.
 2. **Goes first once it has waited long.** A job that has waited longer than `SATQ_AGING_S` seconds (600) goes
    first: a job that came after it is admitted only if, once admitted, it leaves it a free slot (among its `--slots`)
    and its memory; given a choice of free slots, it takes one the old job cannot use. Only the oldest such job goes
@@ -99,22 +99,26 @@ One satq job is one slot: a job that runs k solvers at once should be k satq job
 satq status [--slots N] [--json]
 ```
 
-Shows each slot (free, or busy with its lane, job, satq process, `--mem-gb`, current resident memory, time
-running and command), the jobs still waiting (for a slot or for memory), and memory: what is available and how much
-of it is promised to running jobs. Each job is counted once, in its slot or as waiting: a waiting job holds no slot,
-and `satq status` reads the slots and the waiting jobs under the admission lock, so no job is half-way through its
-admission (it waits at most 2 seconds for the lock, then reads without it). It lists the processes after it has read
-the slots, so a job admitted meanwhile is shown alive. A busy slot whose satq has died shows `satq <pid> (dead: cap
-not enforced)`: its job runs on without a cap, and `lanereg reap --stale` lists it. A slot held by a job of satq 1.0
-that is still waiting for memory (1.0 waited in its slot) shows `waiting for memory` instead of the time running.
+Shows each slot (free, or busy with its lane, job, satq process, `--mem-gb`, current resident memory, time running and
+command), the jobs still waiting (for a slot or for memory), and memory: what is available and how much of it is
+promised to running jobs. Each job is counted once, in its slot or as waiting: a waiting job holds no slot, and `satq
+status` reads the slots and the waiting jobs under the admission lock, so it never sees an admission half-way (it waits
+at most 2 seconds for the lock, then reads without it). A job is listed as waiting once its first check, which it makes
+under that lock (at once, unless the lock is busy), has ended without admitting it, with what it last found lacking: a
+check under the lock records that before letting the lock go, and a look without the lock right after the look. So `satq
+status` never shows a phase the job has not found, though for an instant after a look it may still show the one from
+before. It lists the processes after it has read the slots, so a job admitted meanwhile is shown alive. A busy slot
+whose satq has died shows `satq <pid> (dead: cap not enforced)`: its job runs on without a cap, and `lanereg reap
+--stale` lists it. A slot held by a job of satq 1.0 that is still waiting for memory (1.0 waited in its slot) shows
+`waiting for memory` instead of the time running.
 
 `--json` prints an object with `utc`, `locks` (the lock folder), `busy` (number of busy slots), `available_gb`,
 `promised_gb`, `slots` and `waiting`. Each slot has `slot` and `busy`; a busy one also has `satq_pid`, `satq_alive`,
 `lane`, `mem_gb`, `cap_s`, `since`, `cmd` and, once admitted, `admitted_utc`, `avail_gb` and `promised_gb` (what
 memory looked like at admission), and once started, `job_pid`, `job_lstart`, `job_alive` and `rss_gb`. Each waiting
-job has `satq_pid`, `lane`, `mem_gb`, `cap_s`, `cmd`, `since` and `phase`, what its last try lacked: `waiting for a
+job has `satq_pid`, `lane`, `mem_gb`, `cap_s`, `cmd`, `since` and `phase`, what it last found lacking: `waiting for a
 slot` (also when the free slot is kept for a job that goes first) or `waiting for memory`. `busy` plus the number of
-waiting jobs is the number of jobs.
+waiting jobs is the number of jobs, leaving out any that have not made their first check yet.
 
 Exit code: 0, or 1 if `ps` fails.
 

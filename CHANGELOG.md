@@ -30,8 +30,10 @@ A job waiting for memory no longer holds a slot. [docs/design-1.1.md](docs/desig
 - `satq status` counts each job once, as a busy slot or as waiting, never both: it reads the slots and the waiting
   jobs under the admission lock, waiting at most 2 seconds for it, and lists the processes after it has read the
   slots, so a job admitted meanwhile is shown alive. This fixes `test_slot_limit_3_slots_5_jobs`, which failed now
-  and then when a job holding a slot while it waited for memory was counted twice. A job of satq 1.0 that waits for
-  memory in a slot is shown in its slot, as `waiting for memory`.
+  and then when a job holding a slot while it waited for memory was counted twice. A waiting job is listed from its
+  first check on (1.0 listed it from its start), and its `phase` is what it last found lacking, which a check under
+  the admission lock records before letting the lock go, so `satq status` never shows a phase the job has not found.
+  A job of satq 1.0 that waits for memory in a slot is shown in its slot, as `waiting for memory`.
 - A job whose last check found a free slot and enough memory only after `--admit-timeout` had run out says so
   (`were found too late`), instead of repeating what an earlier check lacked; it still exits 75.
 - `SATQ_VM_STAT` (for tests only) names the `vm_stat` program; the tests point it at one that reports a fixed amount
@@ -43,7 +45,8 @@ A job waiting for memory no longer holds a slot. [docs/design-1.1.md](docs/desig
   checks, and a freed slot brings one memory check when the waiting jobs fit, not one per waiting job; a job whose
   check found room waits out a busy admission lock without checking again; aging survives steps of the wall clock;
   a check that ends past `--admit-timeout` says so; `satq status` counts each job once, next to a stand-in for a satq
-  1.0 job, answers while the admission lock is busy, and shows a job admitted while it waited as alive.
+  1.0 job, answers while the admission lock is busy, shows a job admitted while it waited as alive, and lists a
+  waiting job only from its first check, with what it lacks, even the instant the job lets go of the admission lock.
 - Unchanged: the options and their defaults (`--mem-recheck` is lengthened only while many jobs wait), the exit codes
   (75 still covers a job not admitted in time, for want of a slot or of memory), the `satq.tsv` columns (`wait_s` is
   still all the time before the job started), the `--json` fields and the protections. satq 1.0 and 1.1 can run side

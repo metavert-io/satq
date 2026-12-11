@@ -192,8 +192,9 @@ memory: 23.0 GB available (free+inactive+speculative), 0.2 GB of it promised to 
   waiting  satq 33885  lane demo  waiting for a slot  mem 0.1 GB  since 2026-12-09T19:20:12.233Z  /bin/sleep 4
 ```
 
-On a busy Mac a job may still be starting when `satq status` looks: its slot then shows `job -`. Each job is counted
-once, in a slot or as waiting: a waiting job holds no slot.
+On a busy Mac a job may still be starting when `satq status` looks: its slot then shows `job -`. A job is listed once
+it has checked for a slot and memory, a moment after it starts, and counted once, in a slot or as waiting: a waiting
+job holds no slot.
 
 What happened:
 

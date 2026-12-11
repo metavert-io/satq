@@ -31,7 +31,8 @@ without the lock has found room. In one hold of the lock, it:
    has started, then minus the resident memory of its process group;
 4. applies the aging rule below, which also decides which free slot it may take;
 5. takes that slot (an exclusive `flock`) and writes its admission (`admitted_utc` and its `mem_gb`) into the slot
-   file, or, if the check no longer finds room, takes nothing.
+   file, or, if the check no longer finds room, takes nothing and records what it lacks in its run file (the phase
+   `satq status` shows; see [What satq status shows](#what-satq-status-shows)).
 
 Every admission runs these steps under the same lock, so two jobs never pass the memory check at once: the second
 reads the first one's slot file in step 3 and counts its `--mem-gb` as promised. Two jobs that would each fit alone
@@ -111,12 +112,25 @@ jobs passes a big job that could not have started yet anyway.
 ## What satq status shows
 
 Each job is counted once: a busy slot holds an admitted job, and a job that waits holds no slot and is listed under
-`waiting`, its `phase` saying what its last try lacked (`waiting for a slot`, also when the free slot is kept for a
-job that goes first, or `waiting for memory`). `satq status` reads the slots and the waiting jobs under the admission
-lock, so no job is half-way through its admission when it looks, and a waiting job whose satq holds a slot (a 1.0
-job, below, or a 1.1 job that has just been admitted) is counted with its slot only. An admission holds the lock
-only for a moment, so `satq status` waits at most 2 seconds for it, then reads without it. It lists the processes,
-and reads memory, after it has read the slots, so a job admitted while it waited for the lock is shown alive.
+`waiting`, its `phase` saying what it last found lacking (`waiting for a slot`, also when the free slot is kept for a
+job that goes first, or `waiting for memory`). A waiting job whose satq holds a slot (a 1.0 job, below, or a 1.1 job
+that has just been admitted) is counted with its slot only.
+
+`satq status` reads the slots and the waiting jobs under the admission lock. What it sees there:
+
+- each admission whole or not at all: a job takes its slot and records its admission in one hold of the lock;
+- each waiting job's phase as of its latest check under the lock: a job records what such a check found lacking
+  before it lets the lock go;
+- no job before its first check. A job has no phase until then, and makes that check under the lock, so status lists
+  it only once the check has ended without admitting it: not while the job is starting, nor while it waits for the
+  lock to make that check (an instant, unless the lock is busy);
+- what a look (a check made without the lock) found only once the job has recorded it, right after the look: for
+  that instant status still shows the phase from before.
+
+So `satq status` never shows a phase the job has not found. An admission holds the lock only for a moment, so
+`satq status` waits at most 2 seconds for it, then reads without it, and may then see an admission half-way; the
+phases it shows are still ones the jobs have found. It lists the processes, and reads memory, after it has read the
+slots, so a job admitted while it waited for the lock is shown alive.
 
 ## Running next to 1.0 during an upgrade
 
